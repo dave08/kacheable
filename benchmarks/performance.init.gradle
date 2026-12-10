@@ -1,11 +1,19 @@
 allprojects {
     afterEvaluate {
         if (project.name == 'kacheable-lettuce') {
-            def sourceDirectory = rootProject.findProperty('performanceSourceDir') ?: rootProject.file('benchmarks/src')
+            def sourceDirectory = rootProject.file(rootProject.findProperty('performanceSourceDir') ?: 'benchmarks/src')
             kotlin.sourceSets.test.kotlin.srcDir(sourceDirectory)
+            if (rootProject.findProperty('performanceAcceptanceSession') == 'true') {
+                // The benchmark suites explicitly set real clocks on both revisions.
+                kotlin.sourceSets.test.kotlin.exclude('kacheable/RedisTestSession.kt')
+            }
             tasks.withType(Test).configureEach {
                 testLogging.showStandardStreams = true
                 maxParallelForks = 1
+                def recording = rootProject.findProperty('performanceRecording')
+                if (recording) {
+                    jvmArgs "-XX:StartFlightRecording=filename=${rootProject.file(recording)},settings=profile,dumponexit=true"
+                }
             }
         }
     }

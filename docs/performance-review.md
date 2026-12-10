@@ -7,7 +7,7 @@ separate physical namespace, so ordinary commands no longer need to inspect
 generation metadata. The suspending and blocking adapters share this separation;
 atomic guarded publication still uses Lua.
 
-The latest comparison, against checkpoint `8ec575c`, confirms the removed script
+This namespace comparison, against checkpoint `8ec575c`, confirms the removed script
 work. It does **not** establish that every new feature is free of overhead or that
 production throughput will improve by the local latency ratio. Construction-time
 routing, local reserved-prefix validation, and in-memory synchronization still
