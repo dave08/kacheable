@@ -105,13 +105,13 @@ internal class PartitionCacheRuntime(
         private val hash = addresses.getValue(requestedKeys.first()).key
         private val cacheName = firstRef.entryRef.name
         private val returnCodec = firstRef.returnView.codec
-        private val representativesByFlight = linkedMapOf<String, K>().also { representatives ->
+        private val representativesByField = linkedMapOf<String, K>().also { representatives ->
             requestedKeys.forEach { key ->
-                val identity = fieldIdentity(key)
-                if (!representatives.containsKey(identity)) representatives[identity] = key
+                val field = field(key)
+                if (!representatives.containsKey(field)) representatives[field] = key
             }
         }
-        private val selectionKeys = representativesByFlight.values.toList()
+        private val selectionKeys = representativesByField.values.toList()
         private val sequentialRange = (config.partition as? CachePartitionPolicy.SequentialFrom)?.let { policy ->
             val ints = selectionKeys.map {
                 it as? Int ?: throw IllegalArgumentException("SequentialFrom requires Int entry keys.")
@@ -186,7 +186,7 @@ internal class PartitionCacheRuntime(
                 }
             val loaded = coordinator.loadMany(
                 cacheName = cacheName,
-                entryKeys = keysByFlight.keys.toList(),
+                entryKeys = keysByFlight.keys,
                 store = store,
                 config = config,
                 observation = observation,
@@ -333,6 +333,8 @@ internal class PartitionCacheRuntime(
                     }
                 }
             }
+            // The storage predicate and codecs can cancel after the loader check.
+            currentCoroutineContext().ensureActive()
             if (candidates.isEmpty()) {
                 if (backend.readHash(hash, publishVersion, emptyList()) == null) throw PartitionConflict()
                 observation.storageWrite(CacheWriteResult.Skipped, observation.startTimer())
@@ -417,12 +419,11 @@ internal class PartitionCacheRuntime(
         )
 
         private fun field(key: K): String = addresses[key]?.entry ?: address(ref.entry(key)).entry
-        private fun fieldIdentity(key: K): String = "$hash:${field(key)}"
         private fun flightKey(key: K, generation: String): String = "$hash:$generation:${field(key)}"
 
         private fun orderedValues(values: Map<K, CachedValue<V>>): Map<K, V> = buildMap {
             requestedKeys.forEach { key ->
-                val representative = representativesByFlight.getValue(fieldIdentity(key))
+                val representative = representativesByField.getValue(field(key))
                 values[representative]?.let { put(key, it.value) }
             }
         }

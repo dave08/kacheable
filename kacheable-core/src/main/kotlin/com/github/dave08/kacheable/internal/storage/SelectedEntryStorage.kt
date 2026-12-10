@@ -1,5 +1,8 @@
 package com.github.dave08.kacheable.internal.storage
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+
 import com.github.dave08.kacheable.*
 import com.github.dave08.kacheable.internal.CacheResultPolicy
 import com.github.dave08.kacheable.internal.OperationObservation
@@ -10,6 +13,8 @@ import com.github.dave08.kacheable.store.StoreMutationScope
 
 /** Storage representation only: no loader, fallback, refresh, or coordination decisions. */
 internal class SelectedEntryStorage<K, V>(
+    requestedKeys: List<K>,
+    firstEntry: CacheEntryRef<V>,
     private val entry: (K) -> CacheEntryRef<V>,
     private val store: KacheableStore,
     private val naming: CacheNamingStrategy,
@@ -17,30 +22,50 @@ internal class SelectedEntryStorage<K, V>(
     private val observation: OperationObservation,
 ) {
     private val namer = CacheEntryNamer(naming)
-    private fun ref(key: K) = entry(key).entryRef
-    fun address(key: K): StoreEntryName {
-        val ref = ref(key)
-        val name = namer.nameEntry(ref.name, ref.cacheArgs)
-        return when (ref.storage) {
-            CacheStorage.String -> StringStorageStrategy.storeEntryName(name)
-            CacheStorage.HashMap -> HashMapStorageStrategy.storeEntryName(name)
-            CacheStorage.Set -> membership(key).let { StoreEntryName.Layered(it.membersKey, it.requiredMember) }
+    private val requested = buildMap(requestedKeys.size) {
+        requestedKeys.forEachIndexed { index, key ->
+            put(key, resolve(if (index == 0) firstEntry else entry(key)))
         }
     }
-    fun identity(key: K): String = when (val address = address(key)) {
-        is StoreEntryName.Flat -> address.key
-        is StoreEntryName.Layered -> if (ref(key).storage == CacheStorage.Set)
-            "${address.key}:${address.entry}" else "${address.key}::${address.entry}"
+
+    // Context reads may include arbitrary sibling keys. Keep only the initial selection.
+    private fun resolved(key: K): ResolvedEntry<V> = requested[key] ?: resolve(entry(key))
+
+    private fun resolve(entry: CacheEntryRef<V>): ResolvedEntry<V> {
+        val ref = entry.entryRef
+        if (ref.storage == CacheStorage.Set) {
+            val member = setMembershipEntry(ref.name, ref.cacheArgs, naming)
+            val address = StoreEntryName.Layered(member.membersKey, member.requiredMember)
+            return ResolvedEntry(entry.returnView, address, "${address.key}:${address.entry}", member)
+        }
+
+        val name = namer.nameEntry(ref.name, ref.cacheArgs)
+        val address = if (ref.storage == CacheStorage.String) StringStorageStrategy.storeEntryName(name)
+            else HashMapStorageStrategy.storeEntryName(name)
+        val identity = when (address) {
+            is StoreEntryName.Flat -> address.key
+            is StoreEntryName.Layered -> "${address.key}::${address.entry}"
+        }
+        return ResolvedEntry(entry.returnView, address, identity)
     }
-    private fun membership(key: K) = ref(key).let { setMembershipEntry(it.name, it.cacheArgs, naming) }
+
+    fun address(key: K): StoreEntryName = resolved(key).address
+    fun identity(key: K): String = resolved(key).identity
 
     suspend fun read(keys: List<K>, attempt: CacheReadAttempt): Map<K, CachedValue<V>> {
         if (keys.isEmpty()) return emptyMap()
         val started = observation.startTimer()
         try {
             val result = linkedMapOf<K, CachedValue<V>>()
-            val first = entry(keys.first())
-            when (val view = first.returnView) {
+            val entries = if (attempt == CacheReadAttempt.PartitionContext) {
+                val siblingKeys = keys
+                buildMap { siblingKeys.forEach { key -> getOrPut(key) { resolved(key) } } }
+            } else {
+                requested
+            }
+            fun address(key: K): StoreEntryName = entries.getValue(key).address
+            fun membership(key: K): SetMembershipEntry = checkNotNull(entries.getValue(key).membership)
+            when (val view = entries.getValue(keys.first()).view) {
                 is IsMemberCacheReturn -> {
                     for ((_, group) in keys.groupBy { membership(it).membersKey }) {
                         val spec = membership(group.first())
@@ -80,7 +105,7 @@ internal class SelectedEntryStorage<K, V>(
                         val raw = if (config?.expiryType == ExpiryType.after_access)
                             store.getValuesRefreshingExpire(names, config.expiry) else store.getValues(names)
                         for (key in flat) raw[(address(key) as StoreEntryName.Flat).key]?.let {
-                            result[key] = CachedValue(CacheResultPolicy.decodeCachedResult(it, config, entry(key).returnView.codec))
+                            result[key] = CachedValue(CacheResultPolicy.decodeCachedResult(it, config, entries.getValue(key).view.codec))
                         }
                     }
                     val layered = keys.filter { address(it) is StoreEntryName.Layered }
@@ -88,7 +113,7 @@ internal class SelectedEntryStorage<K, V>(
                         val fields = group.map { (address(it) as StoreEntryName.Layered).entry }.distinct()
                         val raw = store.getHashValues(hash, fields)
                         for (key in group) raw[(address(key) as StoreEntryName.Layered).entry]?.let {
-                            result[key] = CachedValue(CacheResultPolicy.decodeCachedResult(it, config, entry(key).returnView.codec))
+                            result[key] = CachedValue(CacheResultPolicy.decodeCachedResult(it, config, entries.getValue(key).view.codec))
                         }
                         touch(hash, raw.isNotEmpty())
                     }
@@ -111,13 +136,14 @@ internal class SelectedEntryStorage<K, V>(
         val writes = mutableListOf<suspend StoreMutationScope.() -> Unit>()
         val touched = linkedSetOf<String>()
         for ((key, value) in values) {
-            val view = entry(key).returnView
+            val selected = resolved(key)
+            val view = selected.view
             val write: (suspend StoreMutationScope.() -> Unit)? = when (view) {
                 is IsMemberCacheReturn -> {
                     val boolean = value as Boolean
                     if (!shouldWriteSetMembershipResult(boolean, view.cacheFalse) { predicate(value) }) null
                     else {
-                        val spec = membership(key)
+                        val spec = checkNotNull(selected.membership)
                         touched += spec.keyFor(boolean)
                         mutation {
                             deleteSetMember(spec.membersKey, spec.requiredMember)
@@ -128,7 +154,7 @@ internal class SelectedEntryStorage<K, V>(
                 }
                 is EnumMemberCacheReturn<*> -> {
                     if (!predicate(value)) null else {
-                        val spec = membership(key)
+                        val spec = checkNotNull(selected.membership)
                         val index = view.values.indexOfFirst { it == value }
                         require(index >= 0) { "Classification value is not a configured enum member." }
                         val target = spec.classifiedKey(view.valueNames[index])
@@ -142,7 +168,7 @@ internal class SelectedEntryStorage<K, V>(
                 else -> {
                     val raw = CacheResultPolicy.encodeResultToSave(value, config, predicate, view.codec)
                     if (raw == null) null else {
-                        val address = address(key)
+                        val address = selected.address
                         touched += when (address) { is StoreEntryName.Flat -> address.key; is StoreEntryName.Layered -> address.key }
                         mutation { set(address, raw) }
                     }
@@ -154,6 +180,7 @@ internal class SelectedEntryStorage<K, V>(
         if (writes.isEmpty()) return
         val started = observation.startTimer()
         try {
+            currentCoroutineContext().ensureActive()
             store.mutate {
                 writes.forEach { it() }
                 if (config != null && config.expiryType != ExpiryType.none) touched.forEach { setExpire(it, config.expiry) }
@@ -165,5 +192,12 @@ internal class SelectedEntryStorage<K, V>(
         }
     }
 }
+
+private class ResolvedEntry<V>(
+    val view: CacheReturn<V, *>,
+    val address: StoreEntryName,
+    val identity: String,
+    val membership: SetMembershipEntry? = null,
+)
 
 private fun mutation(block: suspend StoreMutationScope.() -> Unit): suspend StoreMutationScope.() -> Unit = block

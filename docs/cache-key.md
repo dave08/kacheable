@@ -559,7 +559,9 @@ Automatic planning currently follows these rules:
 | `partitioned(...)` | any other result | indexed/hash values |
 | `partitioned(...)` | any result with matchable entry key parts | indexed/hash values |
 
-The type system exposes only the override families that make sense for a key shape: exact storage for exact keys, and indexed/membership/enum membership storage for partitioned keys.
+The type system restricts storage overrides by key shape. Exact keys can also use
+[`noStorage()`](../README.md#load-only-keys) to apply suspending load policies without storing results.
+Partitioned keys support indexed, membership and enum membership storage.
 
 ## Loader Resilience
 
@@ -573,7 +575,9 @@ val cache = Kacheable(
     defaultResilience = CacheResilienceConfig(
         singleFlight = SingleFlightMode.Local,
         maxConcurrentLoads = 8,
-        loadTimeout = 2.seconds,
+        executionTimeout = 2.seconds,
+        coordinationTimeout = 500.milliseconds,
+        cleanupTimeout = 1.seconds,
     ),
     configs = mapOf(
         "artist-pages" to CacheConfig(
@@ -598,8 +602,15 @@ The modes are intentionally explicit:
 | `SingleFlightMode.Local` | One loader per cache key per JVM; concurrent callers await the same result. |
 | `SingleFlightMode.Redis` | Cross-process coordination through a distributed-capable store such as Lettuce. |
 | `maxConcurrentLoads` | Limits different cold keys for the same cache so a cold cache cannot consume every backing DB connection. |
-| `loadTimeout` | Bounds the loader path. It does not replace Redis or database driver timeouts. |
+| `executionTimeout` | Bounds owned reads, building and publication after admission and coordination. Defaults to one minute. |
+| `coordinationTimeout` | Bounds cumulative admission, single-flight and partition waiting. Defaults to 30 seconds. |
+| `cleanupTimeout` | Bounds best-effort Redis lease cleanup after releasing local capacity. Defaults to five seconds. |
+| `loadTimeout` | Adds the legacy mode-dependent cap when configured. |
 | `staleOnFailure` / `staleOnTimeout` | Return an already cached value when one exists and the cache opted into that fallback. |
+
+The three new budgets inherit global values when unset in a per-cache override. See the
+[deadline and migration guide](resilience-deadlines.md) for the full boundaries, legacy timer
+interaction, and which settings apply to blocking calls.
 
 Redis single-flight is a store capability. Kacheable fails fast during startup if a cache asks for `SingleFlightMode.Redis` but the configured store cannot provide distributed coordination.
 
@@ -612,10 +623,10 @@ bound queued loads and background loads. Do not combine a group with the legacy 
 
 In the suspending runtime, nested cache loads inherit background execution from a background loader.
 This lets a resource group reserve foreground capacity even when background work is an orchestration
-loader that calls several other cache keys. Keep that orchestration cache in a different group from
-the nested resource caches: the outer loader retains its permit while it awaits them, so sharing a
-small group can deadlock. Blocking caches support total and queued-load limits, but have no
-background policies or coroutine-context propagation.
+loader that calls several other cache keys. Give orchestration loaders a separate group from their
+resource loaders. A suspending miss that tries to reacquire a group held by its caller fails with
+`RecursiveCacheLoadException`, and ordinary hits bypass admission. Blocking caches support total
+and queued-load limits and use their existing blocking admission behavior.
 
 Queued suspending loads use foreground-priority admission with bounded foreground bursts to prevent
 background starvation. When a store implements `AdmissionAwareDistributedSingleFlightStore`,
@@ -624,10 +635,10 @@ admission, and releases the permit immediately if another process already owns t
 Lettuce store implements this capability. The older `DistributedSingleFlightStore` contract remains
 supported as a compatibility path.
 
-Across instances sharing the same Redis namespace, Redis single-flight permits one loader execution
-per cache entry. Multiple instances may schedule background attempts, but non-owners wait for the
-lease holder's stored result. This is per-entry load coordination, not a cluster-wide job scheduler.
-Instances using different stores or namespaces are not coordinated.
+Across instances sharing the same Redis namespace, Redis single-flight uses a finite lease per
+entry. Callers that cannot claim the lease wait for a stored result or try again when the lease
+becomes available. After expiry a new holder can start while the old loader is still running.
+Guarded partitions preserve their generation and revision checks during publication.
 
 Priority admission does not preempt an already executing local or Redis leader. A foreground caller
 can still join an active background load for the same entry. The priority rule changes who may

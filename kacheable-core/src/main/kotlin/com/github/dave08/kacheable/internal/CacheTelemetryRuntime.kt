@@ -14,6 +14,9 @@ import com.github.dave08.kacheable.CacheOperation
 import com.github.dave08.kacheable.CacheOperationResult
 import com.github.dave08.kacheable.CacheReadAttempt
 import com.github.dave08.kacheable.CacheReadResult
+import com.github.dave08.kacheable.CacheResilienceStage
+import com.github.dave08.kacheable.CacheResilienceResult
+import com.github.dave08.kacheable.CacheResilienceObservation
 import com.github.dave08.kacheable.CacheStorageKind
 import com.github.dave08.kacheable.CacheTelemetry
 import com.github.dave08.kacheable.CacheWaitReason
@@ -266,6 +269,11 @@ internal class OperationObservation internal constructor(
         delegate.partitionConflict(attempt, willRetry)
     }
 
+    fun resilienceFailure(stage: CacheResilienceStage, result: CacheResilienceResult) {
+        if (!isEnabled) return
+        (delegate as? CacheResilienceObservation)?.resilienceFailure(stage, result)
+    }
+
     fun complete(result: CacheOperationResult) {
         if (!isEnabled) return
         if (completed.compareAndSet(false, true)) {
@@ -274,7 +282,9 @@ internal class OperationObservation internal constructor(
     }
 
     companion object {
-        fun noop(): OperationObservation = OperationObservation(NoopCacheObservation, 0)
+        private val disabled = OperationObservation(NoopCacheObservation, 0)
+
+        fun noop(): OperationObservation = disabled
     }
 }
 

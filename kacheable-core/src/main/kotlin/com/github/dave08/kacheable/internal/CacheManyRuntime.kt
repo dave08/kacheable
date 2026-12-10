@@ -27,12 +27,14 @@ internal class CacheManyRuntime(
         storeResultIf: (V) -> Boolean,
         block: suspend (List<K>, CacheLoadContext<K, V, P>) -> Map<K, V>,
     ): Map<K, V> {
-        if (ref.keys.isEmpty()) return emptyMap()
-        val first = ref.entry(ref.keys.first()).entryRef
+        val requested = ref.keys.distinct()
+        if (requested.isEmpty()) return emptyMap()
+        val firstEntry = ref.entry(requested.first())
+        val first = firstEntry.entryRef
         val config = configs[first.name]
         return telemetry.observe(first.name, first.storage.toTelemetryKind(), first.loadConcurrency) { observation ->
-            val storage = SelectedEntryStorage(ref.entry, store, naming, config, observation)
-            val representatives = ref.keys.distinct().associateByFirst(storage::identity)
+            val storage = SelectedEntryStorage(requested, firstEntry, ref.entry, store, naming, config, observation)
+            val representatives = requested.associateByFirst(storage::identity)
             val keys = representatives.values.toList()
             val initial = storage.read(keys, CacheReadAttempt.Hot).toMutableMap()
             val unrestored = keys.filterNot(initial::containsKey)
@@ -62,7 +64,7 @@ internal class CacheManyRuntime(
                 try {
                     val loaded = coordinator.loadMany(
                         cacheName = first.name,
-                        entryKeys = byIdentity.keys.toList(),
+                        entryKeys = byIdentity.keys,
                         store = store,
                         config = config,
                         observation = observation,
@@ -90,6 +92,7 @@ internal class CacheManyRuntime(
                                 else loaderAdmission.run(first.name, first.loadConcurrency, observation) {
                                     returned = block(requested, context)
                                 }
+                                currentCoroutineContext().ensureActive()
                                 val loadedValues = checkNotNull(returned).toMap()
                                 require(loadedValues.keys.all { it in requested }) { "Batch loader returned an unrequested key." }
                                 observation.loaderCompleted(trigger, effectiveExecution,
@@ -103,14 +106,17 @@ internal class CacheManyRuntime(
                                 }, started)
                                 throw error
                             } finally { context.close() }
+                            currentCoroutineContext().ensureActive()
                             storage.publish(values, storeResultIf)
                             values.forEach { (key, value) -> completed[key] = CachedValue(value) }
                             values.mapKeys { (key, _) -> storage.identity(key) }.mapValues { CachedValue(it.value) }
                         },
                     )
                     loaded.forEach { (identity, value) -> completed[byIdentity.getValue(identity)] = value }
-                } catch (error: TimeoutCancellationException) { failure = error }
-                catch (error: CancellationException) { throw error }
+                } catch (error: TimeoutCancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    failure = error
+                } catch (error: CancellationException) { throw error }
                 catch (error: Throwable) { failure = error }
 
                 val resilience = coordinator.resilienceFor(config)
@@ -124,7 +130,12 @@ internal class CacheManyRuntime(
                     else -> resilience.staleOnFailure
                 }
                 val recoveryKeys = selected.filterNot(completed::containsKey).filter { key ->
-                    failureFor(key)?.let { trigger == CacheLoadTrigger.Refresh || allowsStale(it) } == true
+                    when (val error = failureFor(key)) {
+                        is TimeoutCancellationException, is CacheLoadTimeoutException -> resilience.staleOnTimeout
+                        null -> false
+                        // An ordinary failed refresh may prefer a concurrently published value.
+                        else -> trigger == CacheLoadTrigger.Refresh || allowsStale(error)
+                    }
                 }
                 if (recoveryKeys.isNotEmpty()) {
                     val recovered = storage.read(recoveryKeys, CacheReadAttempt.SingleFlightRecheck)

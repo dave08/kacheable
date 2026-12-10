@@ -165,10 +165,10 @@ fun combineCacheKey(
     params: Array<out Any?>,
     nullKeyPart: String,
 ): String =
-    if (params.isEmpty()) {
-        name
-    } else {
-        "$name:${params.joinToString(",") { it.toCacheKeySegmentString(nullKeyPart) }}"
+    when (params.size) {
+        0 -> name
+        1 -> "$name:${params[0].toCacheKeySegmentString(nullKeyPart)}"
+        else -> "$name:${combineSecondaryEntryParts(params, nullKeyPart)}"
     }
 
 /**
@@ -183,7 +183,11 @@ fun combineSecondaryEntryParts(params: Array<out Any?>): String =
 fun combineSecondaryEntryParts(
     params: Array<out Any?>,
     nullKeyPart: String,
-): String = params.joinToString(",") { it.toCacheKeySegmentString(nullKeyPart) }
+): String = when (params.size) {
+    0 -> ""
+    1 -> params[0].toCacheKeySegmentString(nullKeyPart)
+    else -> params.joinToString(",") { it.toCacheKeySegmentString(nullKeyPart) }
+}
 
 private fun combineParams(
     primaryParams: Array<out Any?>,

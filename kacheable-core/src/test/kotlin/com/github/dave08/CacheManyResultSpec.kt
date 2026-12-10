@@ -42,6 +42,38 @@ val CacheManyResultSpec by testSuite {
         assertEquals(mapOf(first to "one", alias to "one"), result)
     }
 
+    test("ordinary batches reuse requested encodings and resolve siblings only within each context read") {
+        val cache = Kacheable(InMemoryKacheableStore(), defaultResilience = CacheResilienceConfig(
+            singleFlight = SingleFlightMode.Local,
+            maxConcurrentLoads = 1,
+        ))
+        val encodes = mutableMapOf<ManyLookup, Int>()
+        val part = keyPart<ManyLookup>("id", { lookup ->
+            encodes[lookup] = encodes.getOrDefault(lookup, 0) + 1
+            lookup.id
+        })
+        val key = cacheKey("many-reuse-key", returns<String>(), exact(part))
+        val first = ManyLookup(1, "first")
+        val alias = ManyLookup(1, "alias")
+        val second = ManyLookup(2, "second")
+        val sibling = ManyLookup(3, "sibling")
+        cache(key(sibling)) { "sibling" }
+        encodes.clear()
+
+        val result = cache(key.many(first, alias, second, first)) { keys, context ->
+            assertEquals(listOf(first, second), keys)
+            repeat(2) { assertEquals(CacheEntry.Present("sibling"), context.entry(sibling)) }
+            keys.associateWith { it.description }
+        }
+
+        assertEquals(listOf(first, alias, second), result.keys.toList())
+        assertEquals(mapOf(first to "first", alias to "first", second to "second"), result)
+        assertTrue(encodes.getValue(first) in 1..2) // The public routing check may resolve the first entry.
+        assertEquals(1, encodes[alias])
+        assertEquals(1, encodes[second])
+        assertEquals(2, encodes[sibling])
+    }
+
     test("no-op selections return partial results with the same explicit-null convention") {
         val cache = KacheableNoOp()
         val key = cacheKey("noop-many", returns<String?>(), exact(keyPart<Int>("id")))

@@ -83,6 +83,10 @@ For suspending callers sharing Redis across processes, configure
 `CacheResilienceConfig(singleFlight = SingleFlightMode.Redis)` to coordinate loads across
 processes. Local partition coordination alone is not a distributed lock. Atomic publication
 checks still protect the data if a lock lease expires or another writer bypasses coordination.
+For suspending builds, partition mutex waiting uses the
+[coordination budget](resilience-deadlines.md). Reads and publication under ownership use the
+execution budget. A generation or revision conflict can start a fresh attempt under the configured
+conflict retry policy.
 
 ## Read only what the loader needs
 

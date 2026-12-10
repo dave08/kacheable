@@ -31,6 +31,8 @@ import com.github.dave08.kacheable.internal.storage.shouldWriteSetMembershipResu
 import com.github.dave08.kacheable.primaryKey
 import com.github.dave08.kacheable.store.KacheableStore
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 internal object SetStorageStrategy {
     val storage: CacheStorage.Set = CacheStorage.Set
@@ -142,6 +144,7 @@ internal object SetStorageStrategy {
                     observation,
                     shouldWriteSetMembershipResult(blockResult, cacheFalse, storeResultIf),
                 ) {
+                    currentCoroutineContext().ensureActive()
                     store.replaceSetMembership(
                         member = member,
                         membersKey = membershipEntry.membersKey,
@@ -209,10 +212,12 @@ internal object SetStorageStrategy {
             save = { blockResult ->
                 recordWrite(observation, storeResultIf(blockResult)) {
                     val keyToWrite = membershipEntry.keyForClassificationResult(blockResult, values, valueName)
+                    val candidateKeys = values.map { value -> membershipEntry.classifiedKey(valueName(value)) }
+                    currentCoroutineContext().ensureActive()
                     store.replaceClassifiedMembership(
                         member = member,
                         targetKey = keyToWrite,
-                        candidateKeys = values.map { value -> membershipEntry.classifiedKey(valueName(value)) },
+                        candidateKeys = candidateKeys,
                         expiry = config?.takeIf { it.expiryType != ExpiryType.none }?.expiry,
                     )
                 }

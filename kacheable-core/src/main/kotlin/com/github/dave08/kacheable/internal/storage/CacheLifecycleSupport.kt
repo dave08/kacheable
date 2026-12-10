@@ -18,6 +18,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /** Shared miss, refresh, coordination, and telemetry lifecycle for one scalar cache entry. */
 internal suspend fun <R> invokeCacheLifecycle(
@@ -37,6 +39,10 @@ internal suspend fun <R> invokeCacheLifecycle(
     load: suspend (previous: R?) -> R,
 ): R {
     suspend fun returnCachedOrRefresh(cachedRead: CachedValue<R>): R {
+        if (refreshPolicy !is CacheRefreshPolicy.RefreshIf) {
+            observation.complete(CacheOperationResult.CachedValue)
+            return cachedRead.value
+        }
         var latestCached = cachedRead.value
         val observed = applyRefreshPolicy(
             cached = cachedRead.value,
@@ -55,7 +61,7 @@ internal suspend fun <R> invokeCacheLifecycle(
             readFreshCached = {
                 readCached(CacheReadAttempt.SingleFlightRecheck)
                     ?.also { latestCached = it.value }
-                    ?.takeUnless { refreshPolicy is CacheRefreshPolicy.RefreshIf && refreshPolicy.isStale(it.value) }
+                    ?.takeUnless { refreshPolicy.isStale(it.value) }
             },
             latestCached = { latestCached },
         )
@@ -157,53 +163,48 @@ private suspend fun <R> applyRefreshPolicy(
     loadCoordinator: CacheLoadCoordinator,
     loadConcurrency: LoadConcurrencyGroup?,
     backgroundScope: () -> CoroutineScope,
-    refreshPolicy: CacheRefreshPolicy<R>,
+    refreshPolicy: CacheRefreshPolicy.RefreshIf<R>,
     observation: OperationObservation,
     loadAndSave: suspend (CacheLoadTrigger, CacheExecution) -> R,
     readFreshCached: suspend () -> CachedValue<R>?,
     latestCached: () -> R,
-): ObservedValue<R> = when (refreshPolicy) {
-    is CacheRefreshPolicy.NeverRefresh -> ObservedValue(cached, CacheOperationResult.CachedValue)
-    is CacheRefreshPolicy.RefreshIf -> {
-        if (!refreshPolicy.isStale(cached)) {
-            ObservedValue(cached, CacheOperationResult.CachedValue)
-        } else if (refreshPolicy.inBackground) {
-            backgroundScope().launch(ObservationContext(observation)) {
-                runBackgroundLoad {
-                    loadWithPolicy(
-                        cacheName = cacheName,
-                        entryKey = entryKey,
-                        store = store,
-                        config = config,
-                        loadCoordinator = loadCoordinator,
-                        loadConcurrency = loadConcurrency,
-                        observation = observation,
-                        trigger = CacheLoadTrigger.Refresh,
-                        execution = CacheExecution.Background,
-                        readCached = readFreshCached,
-                        loadAndSave = loadAndSave,
-                        onFailure = { throw it },
-                    )
-                }
+): ObservedValue<R> = when {
+    !refreshPolicy.isStale(cached) -> ObservedValue(cached, CacheOperationResult.CachedValue)
+    refreshPolicy.inBackground -> {
+        backgroundScope().launch(ObservationContext(observation)) {
+            runBackgroundLoad {
+                loadWithPolicy(
+                    cacheName = cacheName,
+                    entryKey = entryKey,
+                    store = store,
+                    config = config,
+                    loadCoordinator = loadCoordinator,
+                    loadConcurrency = loadConcurrency,
+                    observation = observation,
+                    trigger = CacheLoadTrigger.Refresh,
+                    execution = CacheExecution.Background,
+                    readCached = readFreshCached,
+                    loadAndSave = loadAndSave,
+                    onFailure = { throw it },
+                )
             }
-            ObservedValue(cached, CacheOperationResult.Stale)
-        } else {
-            loadWithPolicy(
-                cacheName = cacheName,
-                entryKey = entryKey,
-                store = store,
-                config = config,
-                loadCoordinator = loadCoordinator,
-                loadConcurrency = loadConcurrency,
-                observation = observation,
-                trigger = CacheLoadTrigger.Refresh,
-                execution = CacheExecution.Foreground,
-                readCached = readFreshCached,
-                loadAndSave = loadAndSave,
-                onFailure = { ObservedValue(latestCached(), CacheOperationResult.Stale) },
-            )
         }
+        ObservedValue(cached, CacheOperationResult.Stale)
     }
+    else -> loadWithPolicy(
+        cacheName = cacheName,
+        entryKey = entryKey,
+        store = store,
+        config = config,
+        loadCoordinator = loadCoordinator,
+        loadConcurrency = loadConcurrency,
+        observation = observation,
+        trigger = CacheLoadTrigger.Refresh,
+        execution = CacheExecution.Foreground,
+        readCached = readFreshCached,
+        loadAndSave = loadAndSave,
+        onFailure = { ObservedValue(latestCached(), CacheOperationResult.Stale) },
+    )
 }
 
 private suspend fun <R> loadWithPolicy(
@@ -238,33 +239,46 @@ private suspend fun <R> loadWithPolicy(
             if (trigger == CacheLoadTrigger.Refresh) CacheOperationResult.Refreshed else CacheOperationResult.Loaded,
         )
     } catch (t: TimeoutCancellationException) {
-        readCached().takeIf { resilience.staleOnTimeout }
+        (if (resilience.staleOnTimeout) readCached() else null)
             ?.let { ObservedValue(it.value, CacheOperationResult.Stale) }
             ?: onFailure(t)
     } catch (t: CacheLoadTimeoutException) {
-        readCached().takeIf { resilience.staleOnTimeout }
+        (if (resilience.staleOnTimeout) readCached() else null)
             ?.let { ObservedValue(it.value, CacheOperationResult.Stale) }
             ?: onFailure(t)
     } catch (t: CancellationException) {
         throw t
     } catch (t: Throwable) {
-        readCached().takeIf { resilience.staleOnFailure }
+        (if (resilience.staleOnFailure) readCached() else null)
             ?.let { ObservedValue(it.value, CacheOperationResult.Stale) }
             ?: onFailure(t)
     }
 }
 
-private suspend fun <R> loadAndSaveObserved(
+private suspend inline fun <R> loadAndSaveObserved(
     observation: OperationObservation,
     trigger: CacheLoadTrigger,
     execution: CacheExecution,
     load: suspend () -> R,
     save: suspend (R) -> Unit,
 ): R {
+    val result = loadObserved(observation, trigger, execution, load)
+    currentCoroutineContext().ensureActive()
+    save(result)
+    return result
+}
+
+internal suspend inline fun <R> loadObserved(
+    observation: OperationObservation,
+    trigger: CacheLoadTrigger,
+    execution: CacheExecution,
+    load: suspend () -> R,
+): R {
     observation.loaderStarted(trigger, execution)
     val started = observation.startTimer()
     val result = try {
         load().also {
+            currentCoroutineContext().ensureActive()
             observation.loaderCompleted(trigger, execution, CacheLoadResult.Success, started)
         }
     } catch (t: Throwable) {
@@ -279,7 +293,6 @@ private suspend fun <R> loadAndSaveObserved(
         observation.loaderCompleted(trigger, execution, loadResult, started)
         throw t
     }
-    save(result)
     return result
 }
 

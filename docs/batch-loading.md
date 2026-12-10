@@ -100,7 +100,10 @@ identities. A batch publishes/completes entries it owns before waiting for entri
 owned by another call. Redis entry coordination requires
 `AdmissionAwareDistributedSingleFlightStore` so a batch can claim leases without
 blocking while holding other entries. Existing ordinary lease behavior does not
-add generation fencing or exactly-once loader execution.
+add generation fencing or exactly-once loader execution. Suspending selections use the
+[execution, coordination and cleanup budgets](resilience-deadlines.md). After a timeout, ordinary
+selections can retain values resolved before the timeout and apply their per-entry miss policies to
+unresolved entries. The call propagates an unhandled failure for any entry that remains unresolved.
 
 ## Guarded partitions
 

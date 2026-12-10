@@ -12,6 +12,10 @@ import kotlinx.serialization.serializer
  * for simple exact caches and migration cases.
  */
 interface Kacheable {
+    /** Runs a load-only key using this runtime's admission and execution limits. */
+    suspend operator fun <R> invoke(ref: LoadOnlyEntryRef<R>, block: suspend () -> R): R =
+        throw UnsupportedOperationException("This cache runtime does not support load-only keys.")
+
     /** Existing per-entry policies also apply to selected entries; fallback values are never stored. */
     suspend operator fun <K, V, P : KeyPart<K>> invoke(
         ref: CacheManyRef<K, V, P>,

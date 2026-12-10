@@ -4,6 +4,8 @@ import com.github.dave08.kacheable.store.CacheCodec
 import kotlinx.serialization.KSerializer
 
 internal object NoopKacheable : Kacheable {
+    override suspend fun <R> invoke(ref: LoadOnlyEntryRef<R>, block: suspend () -> R): R = block()
+
     override suspend fun <K, V, P : KeyPart<K>> invoke(
         ref: CacheManyRef<K, V, P>,
         missPolicy: CacheMissPolicy<V>,

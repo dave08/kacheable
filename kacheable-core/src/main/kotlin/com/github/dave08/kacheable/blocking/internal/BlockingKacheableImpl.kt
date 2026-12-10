@@ -92,7 +92,7 @@ internal class BlockingKacheableImpl(
         configs = configs,
         partitionRoutes = PartitionCacheRoutes.create(
             configs, { BlockingPartitionStoreBridge(store) }, namingStrategy,
-            CacheLoadCoordinator(CacheResilienceConfig(), LoadConcurrencySettings()),
+            CacheLoadCoordinator(CacheResilienceConfig(), LoadConcurrencySettings(), applyBuildBudgets = false),
             telemetryRuntime,
             blockingLoaderAdmission(loadCoordinator),
         ),
@@ -101,7 +101,7 @@ internal class BlockingKacheableImpl(
             // Ordinary blocking scalar calls do not apply coroutine resilience policies.
             configs = configs.mapValues { (_, config) -> config.copy(resilience = null) },
             naming = namingStrategy,
-            coordinator = CacheLoadCoordinator(CacheResilienceConfig(), LoadConcurrencySettings()),
+            coordinator = CacheLoadCoordinator(CacheResilienceConfig(), LoadConcurrencySettings(), applyBuildBudgets = false),
             telemetry = telemetryRuntime,
             snapshots = null,
             backgroundScope = { error("Blocking selected-entry loading does not run background work.") },

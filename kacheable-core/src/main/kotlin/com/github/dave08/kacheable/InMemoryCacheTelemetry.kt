@@ -44,7 +44,7 @@ class InMemoryCacheTelemetry(
             storage = operation.storage,
             loadConcurrencyGroup = operation.loadConcurrencyGroup,
         )
-        append(context, CacheDiagnosticStage.Started)
+        append(context) { CacheDiagnosticStage.Started }
         return InMemoryCacheObservation(context)
     }
 
@@ -57,12 +57,12 @@ class InMemoryCacheTelemetry(
             storage = event.storage,
             loadConcurrencyGroup = null,
         )
-        update(context) {
+        update(CacheMetricSeries(context.cacheName, context.storage)) {
             val metric = CacheMaintenanceMetric(event.operation, event.result)
             maintenance[metric] = maintenance.getOrDefault(metric, 0) + 1
             maintenanceDuration.record(event.durationNanos)
         }
-        append(context, CacheDiagnosticStage.Maintenance(event))
+        append(context) { CacheDiagnosticStage.Maintenance(event) }
     }
 
     fun snapshot(): CacheTelemetrySnapshot = synchronized(lock) {
@@ -209,16 +209,16 @@ class InMemoryCacheTelemetry(
         }
     }
 
-    private fun append(
+    private inline fun append(
         context: CacheDiagnosticContext,
-        stage: CacheDiagnosticStage,
+        stage: () -> CacheDiagnosticStage,
     ) {
         if (recentEventCapacity == 0) return
         val event = CacheDiagnosticEvent(
             sequence = CacheEventSequence(nextSequence.incrementAndGet()),
             timestampNanos = System.nanoTime(),
             context = context,
-            stage = stage,
+            stage = stage(),
         )
         synchronized(lock) {
             while (recentEvents.size >= recentEventCapacity) {
@@ -228,59 +228,59 @@ class InMemoryCacheTelemetry(
         }
     }
 
-    private fun update(
-        context: CacheDiagnosticContext,
+    private inline fun update(
+        requested: CacheMetricSeries,
         update: MutableCacheSeries.() -> Unit,
     ) {
         synchronized(lock) {
-            val requested = CacheMetricSeries(context.cacheName, context.storage)
-            val seriesForStorage = mutableSeries.keys.count { it.storage == context.storage }
-            val key = when {
-                mutableSeries.containsKey(requested) -> requested
-                seriesForStorage < maxSeriesPerStorage - 1 -> requested
-                else -> CacheMetricSeries(OverflowCacheName, context.storage)
+            val series = mutableSeries[requested] ?: run {
+                val count = mutableSeries.keys.count { it.storage == requested.storage }
+                val key = if (count < maxSeriesPerStorage - 1) requested
+                    else CacheMetricSeries(OverflowCacheName, requested.storage)
+                mutableSeries.getOrPut(key, ::MutableCacheSeries)
             }
-            mutableSeries.getOrPut(key, ::MutableCacheSeries).update()
+            series.update()
         }
     }
 
     private inner class InMemoryCacheObservation(
         private val context: CacheDiagnosticContext,
-    ) : CacheObservation {
+    ) : CacheResilienceObservation {
+        private val metricSeries = CacheMetricSeries(context.cacheName, context.storage)
         override val operationId: CacheOperationId = context.operationId
         override val correlationId: String? = context.correlationId
 
         override fun storageRead(attempt: CacheReadAttempt, result: CacheReadResult, durationNanos: Long) {
-            update(context) {
+            update(metricSeries) {
                 storageReads[result] = storageReads.getValue(result) + 1
                 storageReadDuration.record(durationNanos)
             }
-            append(context, CacheDiagnosticStage.StorageRead(attempt, result, durationNanos))
+            append(context) { CacheDiagnosticStage.StorageRead(attempt, result, durationNanos) }
         }
 
         override fun loadWaitStarted(reason: CacheWaitReason, role: CacheLoadRole) {
-            update(context) { waiters.started() }
-            append(context, CacheDiagnosticStage.LoadWaitStarted(reason, role))
+            update(metricSeries) { waiters.started() }
+            append(context) { CacheDiagnosticStage.LoadWaitStarted(reason, role) }
         }
 
         override fun loadWait(reason: CacheWaitReason, role: CacheLoadRole, durationNanos: Long) {
-            update(context) {
+            update(metricSeries) {
                 waiters.completed()
                 val metric = CacheWaitMetric(reason, role)
                 loadWaits[metric] = loadWaits.getOrDefault(metric, 0) + 1
                 loadWaitDuration.record(durationNanos)
             }
-            append(context, CacheDiagnosticStage.LoadWait(reason, role, durationNanos))
+            append(context) { CacheDiagnosticStage.LoadWait(reason, role, durationNanos) }
         }
 
         override fun loaderStarted(trigger: CacheLoadTrigger, execution: CacheExecution) {
-            update(context) {
+            update(metricSeries) {
                 when (execution) {
                     CacheExecution.Foreground -> foregroundLoaders.started()
                     CacheExecution.Background -> backgroundLoaders.started()
                 }
             }
-            append(context, CacheDiagnosticStage.LoaderStarted(trigger, execution))
+            append(context) { CacheDiagnosticStage.LoaderStarted(trigger, execution) }
         }
 
         override fun loaderCompleted(
@@ -289,37 +289,45 @@ class InMemoryCacheTelemetry(
             result: CacheLoadResult,
             durationNanos: Long,
         ) {
-            update(context) {
+            update(metricSeries) {
                 when (execution) {
                     CacheExecution.Foreground -> foregroundLoaders.completed()
                     CacheExecution.Background -> backgroundLoaders.completed()
                 }
-                loaders[CacheLoaderMetric(trigger, execution, result)] =
-                    loaders.getOrDefault(CacheLoaderMetric(trigger, execution, result), 0) + 1
+                val metric = CacheLoaderMetric(trigger, execution, result)
+                loaders[metric] = loaders.getOrDefault(metric, 0) + 1
                 loaderDuration.record(durationNanos)
             }
-            append(context, CacheDiagnosticStage.LoaderCompleted(trigger, execution, result, durationNanos))
+            append(context) { CacheDiagnosticStage.LoaderCompleted(trigger, execution, result, durationNanos) }
         }
 
         override fun partitionConflict(attempt: Int, willRetry: Boolean) {
-            update(context) { partitionConflicts++ }
-            append(context, CacheDiagnosticStage.PartitionConflict(attempt, willRetry))
+            update(metricSeries) { partitionConflicts++ }
+            append(context) { CacheDiagnosticStage.PartitionConflict(attempt, willRetry) }
+        }
+
+        override fun resilienceFailure(stage: CacheResilienceStage, result: CacheResilienceResult) {
+            update(metricSeries) {
+                val metric = CacheResilienceMetric(stage, result)
+                resilienceFailures[metric] = resilienceFailures.getOrDefault(metric, 0) + 1
+            }
+            append(context) { CacheDiagnosticStage.ResilienceFailure(stage, result) }
         }
 
         override fun storageWrite(result: CacheWriteResult, durationNanos: Long) {
-            update(context) {
+            update(metricSeries) {
                 storageWrites[result] = storageWrites.getValue(result) + 1
                 storageWriteDuration.record(durationNanos)
             }
-            append(context, CacheDiagnosticStage.StorageWrite(result, durationNanos))
+            append(context) { CacheDiagnosticStage.StorageWrite(result, durationNanos) }
         }
 
         override fun complete(result: CacheOperationResult, durationNanos: Long) {
-            update(context) {
+            update(metricSeries) {
                 operations[result] = operations.getValue(result) + 1
                 operationDuration.record(durationNanos)
             }
-            append(context, CacheDiagnosticStage.Completed(result, durationNanos))
+            append(context) { CacheDiagnosticStage.Completed(result, durationNanos) }
         }
     }
 
@@ -349,6 +357,11 @@ data class CacheMaintenanceMetric(
     val result: CacheMaintenanceResult,
 )
 
+data class CacheResilienceMetric(
+    val stage: CacheResilienceStage,
+    val result: CacheResilienceResult,
+)
+
 data class CacheTelemetrySnapshot(
     val series: Map<CacheMetricSeries, CacheSeriesSnapshot>,
     val capturedAtEpochMillis: Long,
@@ -374,6 +387,7 @@ data class CacheSeriesSnapshot(
     val backgroundLoaders: CacheActivitySnapshot,
     val waiters: CacheActivitySnapshot,
     val partitionConflicts: Long = 0,
+    val resilienceFailures: Map<CacheResilienceMetric, Long> = emptyMap(),
 )
 
 data class CacheActivitySnapshot(
@@ -537,6 +551,11 @@ interface CacheDiagnosticStage {
 
     data class PartitionConflict(val attempt: Int, val willRetry: Boolean) : CacheDiagnosticStage
 
+    data class ResilienceFailure(
+        val stage: CacheResilienceStage,
+        val result: CacheResilienceResult,
+    ) : CacheDiagnosticStage
+
     data class StorageWrite(
         val result: CacheWriteResult,
         val durationNanos: Long,
@@ -569,6 +588,7 @@ fun InMemoryCacheTelemetry.snapshots(
 
 private class MutableCacheSeries {
     var partitionConflicts = 0L
+    val resilienceFailures = linkedMapOf<CacheResilienceMetric, Long>()
     val operations = CacheOperationResult.entries.associateWithTo(linkedMapOf()) { 0L }
     val storageReads = CacheReadResult.entries.associateWithTo(linkedMapOf()) { 0L }
     val loadWaits = linkedMapOf<CacheWaitMetric, Long>()
@@ -602,6 +622,7 @@ private class MutableCacheSeries {
         backgroundLoaders = backgroundLoaders.snapshot(),
         waiters = waiters.snapshot(),
         partitionConflicts = partitionConflicts,
+        resilienceFailures = resilienceFailures.toMap(),
     )
 }
 
@@ -695,6 +716,9 @@ private fun CacheDiagnosticStage.render(): String = when (this) {
 
     is CacheDiagnosticStage.PartitionConflict ->
         "partition-conflict attempt=$attempt will-retry=$willRetry"
+
+    is CacheDiagnosticStage.ResilienceFailure ->
+        "resilience-failure stage=$stage result=$result"
 
     is CacheDiagnosticStage.StorageWrite ->
         "write result=$result duration=${formatNanos(durationNanos)}"

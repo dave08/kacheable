@@ -14,6 +14,7 @@ OpenTelemetry SDK or export traces to Tempo.
 | `loaderStarted` / `loaderCompleted` | How long did application loading take, and did it succeed, fail, or time out? |
 | `storageWrite` | Was a result stored, skipped (including a competing winner), or did publication fail? |
 | `partitionConflict` | Which load attempt lost its generation/revision and will another attempt run? |
+| `resilienceFailure` | Did an execution, coordination or cleanup budget expire, or did lease release fail? |
 | `maintenance` | What happened during invalidation or snapshot work? |
 
 Partition reads distinguish `Conflict` from `Absent` and `Failed`. A conflict callback reports
@@ -21,7 +22,7 @@ the one-based attempt number and `willRetry`; it does not expose key values or p
 The final operation result reports failure when the retry limit is exhausted.
 
 Use `InMemoryCacheTelemetry` for bounded local diagnostics. Its events and counters include
-partition waits, sibling reads, and conflicts. It is not an OTLP exporter.
+partition waits, sibling reads, conflicts and `resilienceFailures` counts by stage and result.
 
 ## Connecting an application to Tempo
 
@@ -57,7 +58,13 @@ Existing adapters continue receiving the callbacks they implement. To expose the
 2. Override `partitionConflict(attempt, willRetry)` and forward it through any composite/fan-out
    adapter. Its default implementation does nothing, so an old composite silently drops it.
 3. Record storage read/write stages if you need to distinguish cache I/O from repository time.
-4. Keep background behavior and nested operation linkage explicit in integration tests.
+4. To receive resilience events, return a `CacheResilienceObservation` from `CacheTelemetry.begin`
+   and forward `resilienceFailure(stage, result)` through any composite adapter. The stages are
+   `Execution`, `Coordination` and `Cleanup`. Each can report `Timeout`. Lease-release errors
+   can report `Cleanup` with `Failure`. The caller can still receive a successful load when cleanup fails.
+5. Handle `CacheStorageKind.LoadOnly` when mapping operation storage kinds, including in exhaustive
+   `when` expressions. Load-only calls can emit loader and wait events without emitting storage I/O.
+6. Keep background behavior and nested operation linkage explicit in integration tests.
 
 Use bounded metric dimensions such as cache family, storage, result, stage, and wait reason.
 Do not use cache arguments, payloads, trace IDs, or operation IDs as metric labels. Telemetry

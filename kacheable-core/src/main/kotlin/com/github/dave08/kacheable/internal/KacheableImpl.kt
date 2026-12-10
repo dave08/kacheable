@@ -8,10 +8,13 @@ import com.github.dave08.kacheable.CacheLoadContext
 import com.github.dave08.kacheable.CacheConfig
 import com.github.dave08.kacheable.CacheCorrelationProvider
 import com.github.dave08.kacheable.CacheEntryPartRef
+import com.github.dave08.kacheable.CacheExecution
+import com.github.dave08.kacheable.CacheLoadTrigger
 import com.github.dave08.kacheable.CacheMaintenanceOperation
 import com.github.dave08.kacheable.CacheMaintenanceResult
 import com.github.dave08.kacheable.CacheMissPolicy
 import com.github.dave08.kacheable.CacheNamingStrategy
+import com.github.dave08.kacheable.CacheOperationResult
 import com.github.dave08.kacheable.CacheRefreshPolicy
 import com.github.dave08.kacheable.CacheResilienceConfig
 import com.github.dave08.kacheable.CacheReturn
@@ -23,6 +26,7 @@ import com.github.dave08.kacheable.EnumMemberCacheReturn
 import com.github.dave08.kacheable.Kacheable
 import com.github.dave08.kacheable.KeyPart
 import com.github.dave08.kacheable.LoadConcurrencySettings
+import com.github.dave08.kacheable.LoadOnlyEntryRef
 import com.github.dave08.kacheable.NoopCacheSnapshotStore
 import com.github.dave08.kacheable.NoopCacheTelemetry
 import com.github.dave08.kacheable.PartitionCacheEntryRef
@@ -33,6 +37,7 @@ import com.github.dave08.kacheable.StoredCachePartRef
 import com.github.dave08.kacheable.internal.snapshot.CacheSnapshotCoordinator
 import com.github.dave08.kacheable.internal.storage.TypedStorage
 import com.github.dave08.kacheable.internal.storage.TypedStorages
+import com.github.dave08.kacheable.internal.storage.loadObserved
 import com.github.dave08.kacheable.internal.storage.hash.HashMapTypedStorage
 import com.github.dave08.kacheable.internal.storage.hash.PartitionCacheRoutes
 import com.github.dave08.kacheable.internal.storage.set.SetTypedStorage
@@ -51,7 +56,7 @@ import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
 
 internal class KacheableImpl(
-    store: KacheableStore,
+    private val store: KacheableStore,
     private val configs: Map<String, CacheConfig>,
     namingStrategy: CacheNamingStrategy,
     private val jsonParser: Json,
@@ -105,6 +110,22 @@ internal class KacheableImpl(
     private val manyRuntime = CacheManyRuntime(
         store, configs, namingStrategy, loadCoordinator, telemetryRuntime, snapshotCoordinator, backgroundScopeProvider::get,
     )
+
+    override suspend fun <R> invoke(ref: LoadOnlyEntryRef<R>, block: suspend () -> R): R =
+        telemetryRuntime.observe(ref.name, CacheStorageKind.LoadOnly, ref.loadConcurrency) { observation ->
+            loadCoordinator.load(
+                cacheName = ref.name,
+                entryKey = "",
+                store = store,
+                config = configs[ref.name],
+                observation = observation,
+                loadConcurrencyGroup = ref.loadConcurrency,
+                execution = CacheExecution.Foreground,
+                readCached = { null },
+                loadAndSave = { execution -> loadObserved(observation, CacheLoadTrigger.Miss, execution, block) },
+                loadOnly = ref,
+            ).also { observation.complete(CacheOperationResult.Loaded) }
+        }
 
     override suspend fun <K, V, P : KeyPart<K>> invoke(
         ref: CacheManyRef<K, V, P>,

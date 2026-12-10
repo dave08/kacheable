@@ -22,6 +22,8 @@ import com.github.dave08.kacheable.internal.snapshot.CacheSnapshotCoordinator
 import com.github.dave08.kacheable.store.CacheCodec
 import com.github.dave08.kacheable.store.KacheableStore
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 internal suspend fun <R> KacheableStore.invokeAtAddress(
     entryName: StoreEntryName,
@@ -37,27 +39,53 @@ internal suspend fun <R> KacheableStore.invokeAtAddress(
     storeResultIf: (R) -> Boolean,
     observation: OperationObservation,
     block: suspend (previous: R?) -> R,
-): R = invokeCacheLifecycle(
-    cacheName = cacheName,
-    entryKey = entryName.cacheLoadKey,
-    store = this,
-    config = configs[cacheName],
-    loadCoordinator = loadCoordinator,
-    loadConcurrency = loadConcurrency,
-    backgroundScope = backgroundScope,
-    missPolicy = missPolicy,
-    refreshPolicy = refreshPolicy,
-    observation = observation,
-    restoreCached = { snapshotCoordinator?.restoreEntry(cacheName, entryName) },
-    readCached = { attempt ->
-        readObservedRawValue(entryName, configs[cacheName], observation, attempt)
-            ?.let { CachedValue(CacheResultPolicy.decodeCachedResult(it, configs[cacheName], codec)) }
-    },
-    save = { result ->
-        saveLoaderResult(entryName, result, configs[cacheName], storeResultIf, codec, observation)
-    },
-    load = block,
+): R = invokeAtAddressWithCodec(
+    entryName, cacheName, configs, loadCoordinator, loadConcurrency, snapshotCoordinator, backgroundScope,
+    { codec }, missPolicy, refreshPolicy, storeResultIf, observation, block,
 )
+
+private suspend inline fun <R> KacheableStore.invokeAtAddressWithCodec(
+    entryName: StoreEntryName,
+    cacheName: String,
+    configs: Map<String, CacheConfig>,
+    loadCoordinator: CacheLoadCoordinator,
+    loadConcurrency: LoadConcurrencyGroup?,
+    snapshotCoordinator: CacheSnapshotCoordinator?,
+    noinline backgroundScope: () -> CoroutineScope,
+    crossinline codec: () -> CacheCodec<R>,
+    missPolicy: CacheMissPolicy<R>,
+    refreshPolicy: CacheRefreshPolicy<R>,
+    noinline storeResultIf: (R) -> Boolean,
+    observation: OperationObservation,
+    noinline block: suspend (previous: R?) -> R,
+): R {
+    val config = configs[cacheName]
+    return invokeCacheLifecycle(
+        cacheName = cacheName,
+        entryKey = entryName.cacheLoadKey,
+        store = this,
+        config = config,
+        loadCoordinator = loadCoordinator,
+        loadConcurrency = loadConcurrency,
+        backgroundScope = backgroundScope,
+        missPolicy = missPolicy,
+        refreshPolicy = refreshPolicy,
+        observation = observation,
+        restoreCached = if (config?.snapshot != null && snapshotCoordinator != null) {
+            { snapshotCoordinator.restoreEntry(cacheName, entryName) }
+        } else {
+            null
+        },
+        readCached = { attempt ->
+            readObservedRawValue(entryName, config, observation, attempt)
+                ?.let { CachedValue(CacheResultPolicy.decodeCachedResult(it, config, codec())) }
+        },
+        save = { result ->
+            saveLoaderResult(entryName, result, config, storeResultIf, codec(), observation)
+        },
+        load = block,
+    )
+}
 
 internal suspend fun <R> KacheableStore.invokeAtAddress(
     entryName: StoreEntryName,
@@ -73,37 +101,10 @@ internal suspend fun <R> KacheableStore.invokeAtAddress(
     storeResultIf: (R) -> Boolean,
     observation: OperationObservation,
     block: suspend (previous: R?) -> R,
-): R = invokeCacheLifecycle(
-    cacheName = cacheName,
-    entryKey = entryName.cacheLoadKey,
-    store = this,
-    config = configs[cacheName],
-    loadCoordinator = loadCoordinator,
-    loadConcurrency = loadConcurrency,
-    backgroundScope = backgroundScope,
-    missPolicy = missPolicy,
-    refreshPolicy = refreshPolicy,
-    observation = observation,
-    restoreCached = { snapshotCoordinator?.restoreEntry(cacheName, entryName) },
-    readCached = { attempt ->
-        readDecodedCachedValue(entryName, configs[cacheName], returnView, observation, attempt)
-    },
-    save = { result ->
-        saveLoaderResult(entryName, result, configs[cacheName], storeResultIf, returnView.codec, observation)
-    },
-    load = block,
+): R = invokeAtAddressWithCodec(
+    entryName, cacheName, configs, loadCoordinator, loadConcurrency, snapshotCoordinator, backgroundScope,
+    { returnView.codec }, missPolicy, refreshPolicy, storeResultIf, observation, block,
 )
-
-private suspend fun <R> KacheableStore.readDecodedCachedValue(
-    entryName: StoreEntryName,
-    config: CacheConfig?,
-    returnView: CacheReturn<R, *>,
-    observation: OperationObservation,
-    attempt: CacheReadAttempt,
-): CachedValue<R>? {
-    val raw = readObservedRawValue(entryName, config, observation, attempt) ?: return null
-    return CachedValue(CacheResultPolicy.decodeCachedResult(raw, config, returnView.codec))
-}
 
 private suspend fun KacheableStore.readObservedRawValue(
     entryName: StoreEntryName,
@@ -277,6 +278,7 @@ private suspend fun KacheableStore.save(
 ) {
     val started = observation.startTimer()
     try {
+        currentCoroutineContext().ensureActive()
         if ((config?.expiryType ?: ExpiryType.none) == ExpiryType.none) {
             set(entryName, value)
         } else {

@@ -75,3 +75,6 @@ data class LoadConcurrencySettings(
 )
 
 class CacheLoadRejectedException(message: String) : RuntimeException(message)
+
+/** A suspending loader or its descendant requested admission that the loader already holds. */
+class RecursiveCacheLoadException(message: String) : IllegalStateException(message)

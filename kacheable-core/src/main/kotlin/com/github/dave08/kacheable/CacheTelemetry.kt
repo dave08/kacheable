@@ -57,6 +57,7 @@ enum class CacheStorageKind {
     String,
     HashMap,
     Set,
+    LoadOnly,
 }
 
 enum class CacheReadAttempt {
@@ -101,6 +102,18 @@ enum class CacheLoadResult {
     Timeout,
     Failure,
     Cancelled,
+}
+
+/** The bounded runtime stage where a resilience failure occurred. */
+enum class CacheResilienceStage {
+    Execution,
+    Coordination,
+    Cleanup,
+}
+
+enum class CacheResilienceResult {
+    Timeout,
+    Failure,
 }
 
 enum class CacheWriteResult {
@@ -205,6 +218,16 @@ interface CacheObservation {
     ) = Unit
 }
 
+/**
+ * Optional stage detail for observations that opt in to resilience diagnostics.
+ *
+ * These events supplement loader and caller-visible operation results. Keeping this capability
+ * separate preserves the existing [CacheObservation] contract for Java implementations.
+ */
+interface CacheResilienceObservation : CacheObservation {
+    fun resilienceFailure(stage: CacheResilienceStage, result: CacheResilienceResult) = Unit
+}
+
 object NoopCacheTelemetry : CacheTelemetry {
     override fun begin(operation: CacheOperation): CacheObservation = NoopCacheObservation
 }
@@ -235,7 +258,7 @@ class SafeCacheTelemetry(
 
 private class SafeCacheObservation(
     private val delegate: CacheObservation,
-) : CacheObservation {
+) : CacheResilienceObservation {
     override val operationId: CacheOperationId?
         get() = try {
             delegate.operationId
@@ -281,6 +304,10 @@ private class SafeCacheObservation(
 
     override fun partitionConflict(attempt: Int, willRetry: Boolean) {
         safely { delegate.partitionConflict(attempt, willRetry) }
+    }
+
+    override fun resilienceFailure(stage: CacheResilienceStage, result: CacheResilienceResult) {
+        safely { (delegate as? CacheResilienceObservation)?.resilienceFailure(stage, result) }
     }
 
     override fun complete(result: CacheOperationResult, durationNanos: Long) {
