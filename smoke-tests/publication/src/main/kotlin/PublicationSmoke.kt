@@ -8,6 +8,7 @@ import com.github.dave08.kacheable.store.InMemoryKacheableStore
 import io.lettuce.core.api.StatefulRedisConnection
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
+import kotlin.time.Duration.Companion.seconds
 
 @Serializable
 data class Window(val offset: Int, val limit: Int)
@@ -16,10 +17,25 @@ data class Window(val offset: Int, val limit: Int)
 data class Chunk(val ids: List<Int>)
 
 fun main() = runBlocking {
+    loadOnlyRecomputesThroughDelegate()
     ordinaryCacheRetainsItsValue()
     enumerablePartitionRetainsTheLogicalKey()
     selectedValuesShareScalarEntries()
     println("Published API smoke checks passed.")
+}
+
+private suspend fun loadOnlyRecomputesThroughDelegate() {
+    val cache: Kacheable = PublishedCacheWrapper(Kacheable(
+        InMemoryKacheableStore(),
+        defaultResilience = CacheResilienceConfig(executionTimeout = 1.seconds),
+    ))
+    val group = loadConcurrencyGroup("publication-loads", LoadConcurrencyConfig(maxConcurrentLoads = 1))
+    val key = cacheKey(
+        "live-value", returns<Int>(), key = exact(keyPart<Int>("id")),
+        storage = noStorage(), loadConcurrency = group,
+    )
+    var calls = 0
+    repeat(2) { check(cache(key(1)) { ++calls } == it + 1) }
 }
 
 private suspend fun ordinaryCacheRetainsItsValue() {

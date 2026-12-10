@@ -2,6 +2,9 @@
 
 > [!IMPORTANT]
 > Kacheable is production-usable, but it is still a `0.x` library. The typed cache-key API is the intended direction and should be safe to try in real applications, while minor source-level refinements may still happen before `1.0` as community feedback comes in.
+>
+> Upgrading from alpha04 requires rebuilding consumers. Suspending cache loads now have finite default
+> deadlines. See the [alpha05 migration guide](docs/resilience-deadlines.md#upgrading-from-alpha04).
 
 > [!NOTE]
 > Cached values currently use Kotlinx Serialization JSON by default, so stored value types should be `@Serializable` unless you provide a custom codec.
@@ -30,7 +33,8 @@ cache plumbing.
 
 ## Installation
 
-Releases are available from JitPack. Add the repository after Maven Central:
+Releases are available from JitPack once the matching tag builds successfully. The examples below
+use the version of this source tree. Add the repository after Maven Central:
 
 ```kotlin
 dependencyResolutionManagement {
@@ -45,7 +49,7 @@ For the in-memory store and core API:
 
 ```kotlin
 dependencies {
-    implementation("com.github.dave08.kacheable:kacheable-core:0.3.0-alpha04")
+    implementation("com.github.dave08.kacheable:kacheable-core:0.3.0-alpha05")
 }
 ```
 
@@ -53,7 +57,7 @@ For Redis, use the Lettuce module instead; it brings in `kacheable-core` transit
 
 ```kotlin
 dependencies {
-    implementation("com.github.dave08.kacheable:kacheable-lettuce:0.3.0-alpha04")
+    implementation("com.github.dave08.kacheable:kacheable-lettuce:0.3.0-alpha05")
 }
 ```
 
@@ -553,7 +557,8 @@ Use nullable key parts when `null` is a real part of the repository call identit
 
 ## Resilience
 
-Kacheable does not add loader coordination by default. Plain cache misses keep the simple behavior: if ten callers miss the same key at the same time, all ten loaders may run.
+Plain cache misses use no single-flight by default. If ten callers miss the same key at the same
+time, all ten loaders may run within their own execution budgets.
 
 For expensive loaders, configure resilience globally or per cache:
 
@@ -563,7 +568,9 @@ val cache = Kacheable(
     defaultResilience = CacheResilienceConfig(
         singleFlight = SingleFlightMode.Local, // 1
         maxConcurrentLoads = 8,                // 2
-        loadTimeout = 2.seconds,               // 3
+        executionTimeout = 2.seconds,          // 3
+        coordinationTimeout = 500.milliseconds,
+        cleanupTimeout = 1.seconds,
         staleOnTimeout = true,                 // 4
     ),
     configs = mapOf(
@@ -574,6 +581,7 @@ val cache = Kacheable(
             resilience = CacheResilienceConfig(
                 singleFlight = SingleFlightMode.Redis,
                 maxConcurrentLoads = 3,
+                staleOnTimeout = true,
             ),
         ),
     ),
@@ -582,8 +590,19 @@ val cache = Kacheable(
 
 1. `Local` runs one loader per cache key per JVM; concurrent callers await the same result.
 2. `maxConcurrentLoads` limits how many different cold keys can load for that cache at once.
-3. `loadTimeout` bounds the loader path. It does not change Redis command timeouts.
+3. `executionTimeout` bounds owned building and publication after admission and partition waiting.
+   `coordinationTimeout` bounds cumulative admission/single-flight/partition waiting; `cleanupTimeout`
+   bounds total best-effort Redis lease cleanup after local capacity has been returned.
+   These settings do not change Redis command timeouts.
 4. `staleOnTimeout` and `staleOnFailure` may return a previously cached value when one exists.
+
+Suspending builds default to a one-minute execution budget, 30 seconds of cumulative coordination,
+and five seconds of total Redis cleanup. Each new duration inherits the global value when null. Other resilience fields use the selected
+configuration as a whole.
+`Duration.INFINITE` explicitly disables execution or coordination deadlines. Cleanup must remain
+finite. Existing `loadTimeout` remains an additional legacy timeout with mode-dependent scope.
+See [deadline semantics and migration](docs/resilience-deadlines.md) before upgrading an application
+that uses it. Blocking APIs retain their existing behavior and do not adopt these new budgets.
 
 `SingleFlightMode.Redis` coordinates across processes with Redis lock keys. It requires a store that supports distributed coordination, such as the Lettuce store. Kacheable fails fast during startup if Redis single-flight is configured against a store that cannot provide it.
 
@@ -629,6 +648,41 @@ bounded foreground burst so sustained request traffic cannot starve maintenance 
 `maxQueuedLoads` rejects excess work with `CacheLoadRejectedException`; normal miss and stale
 policies can handle that loader failure.
 
+### Load-only keys
+
+Use `storage = noStorage()` for exact keys whose suspending loaders need concurrency and deadline
+policies without cached values. A stored key using `cacheIf` still reads the cache, then checks the
+result of a miss to decide whether to store it.
+
+```kotlin
+val artistId = keyPart<Int>("artistId")
+val liveArtist = cacheKey(
+    "live-artist",
+    returns<Artist>(),
+    key = exact(artistId),
+    storage = noStorage(),
+    loadConcurrency = databaseLoads,
+)
+
+val artist = cache(liveArtist(id)) { fetchArtist(id) }
+```
+
+Load-only keys skip store reads, writes, serialization and Redis leases. They use the configured
+`executionTimeout` once admitted and can share a concurrency group with stored keys. Each call runs
+its loader by default. In this mode a zero-argument declaration can cover calls with different inputs.
+
+`noStorage(coalesce = true)` lets overlapping calls to the same declaration with equal encoded
+arguments share a result within a single runtime. Reuse the declaration and include every input
+that affects the result. Key parts can encode strings, numeric primitives, booleans, characters,
+enums, UUIDs, nulls and nested lists of supported values. Unsupported segments and cyclic lists
+run independently. Joiners use their own coordination budget and share the leader’s result or
+failure. Cancellation of the leader ends the shared load.
+
+Load-only keys work with a regular in-memory runtime without Redis. `KacheableNoOp()` executes
+callbacks directly, including when coalescing is requested.
+
+### Redis single-flight and admission
+
 With the Lettuce store and Redis single-flight, admission happens before distributed leadership.
 The admitted caller rechecks the cache and tries to claim the Redis lease. If another pod already
 owns that entry, the caller releases its local permit immediately and waits as a joiner. A
@@ -637,10 +691,11 @@ capacity. Custom stores implementing only `DistributedSingleFlightStore` retain 
 path; stores can opt into the improved ordering with
 `AdmissionAwareDistributedSingleFlightStore`.
 
-Redis single-flight makes loader execution unique per cache entry across instances that share the
-same Redis namespace. Each instance may still schedule a background attempt, but only the lease
-holder runs the loader; the others wait for the stored result. It is not a cluster-wide background
-job scheduler, and it does not coordinate instances using different stores or namespaces.
+Redis single-flight coordinates builders per entry across instances sharing the same namespace.
+Each instance may schedule a background attempt, but only the current lease holder starts building;
+the others wait for the stored result. Finite leases can expire, so this does not guarantee exclusive
+execution after expiry or fence ordinary writes. Guarded partitions retain generation/revision
+checks. It is not a cluster-wide background job scheduler.
 
 Admission does not preempt a loader that already owns a local or Redis single-flight entry. A
 foreground request may legitimately join an actively executing background loader for the same
@@ -648,8 +703,10 @@ entry. The priority rule prevents queued background work from claiming leadershi
 foreground work; it does not cancel or promote work that is already running.
 
 Do not put an orchestration cache and the nested resource caches it awaits in the same group. The
-outer loader retains its permit while awaiting the nested cache; a small or exhausted group can
-therefore deadlock. Give orchestration work its own group, such as `home-probes`, and put the
+outer loader retains its permit while awaiting the nested cache. Suspending misses that recursively
+acquire an active admission boundary now fail with `RecursiveCacheLoadException`, even if spare
+capacity exists; ordinary hits remain usable. Normal failure/fallback policies still apply.
+Give orchestration work its own group, such as `home-probes`, and put the
 loaders that actually consume database connections in a resource group such as `odoo-db`.
 
 Applications can override a declared group without replacing its typed identity, and can specify
@@ -861,7 +918,8 @@ Retention modes:
 
 For tracing adapters and the new partition hooks, see [telemetry and tracing](docs/telemetry-and-tracing.md).
 The [ordinary-cache performance review](docs/performance-review.md) covers measured overhead
-with optional features disabled.
+with optional features disabled. The [release benchmark](benchmarks/acceptance/README.md)
+compares stored-cache latency and Redis command counts against an earlier release tag.
 
 Kacheable can report semantic cache behavior without depending on a metrics backend. The built-in
 in-memory implementation is intended for tests and local diagnostics:

@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.0-alpha05
+
+- Bound suspending builds by default: one-minute owned execution, 30-second cumulative
+  coordination, five-second total Redis cleanup. Add global/per-cache inheritance and explicit
+  unlimited execution/wait choices; retain blocking behavior. See
+  [migration notes](docs/resilience-deadlines.md). Update core and Lettuce together and recompile
+  consumers against the new version.
+- Expose `CacheLoadTimeoutException` in `com.github.dave08.kacheable` for callers handling
+  coordination and execution deadlines. Existing catches of the old JVM type keep working.
+- Return local loader capacity and finish guarded partition access before bounded, token-aware
+  Redis cleanup. Cleanup failures are reported independently and no longer mask loader results.
+- Charge final owned reads to execution rather than coordination, skip recovery reads when stale
+  policies are disabled, and clamp derived leases to at least one millisecond for Redis PX.
+- Prevent publication of values returned after loader cancellation, including selected entries.
+- Reject recursive acquisition of an active suspending admission boundary without reusing permits.
+- Reclaim abandoned queue grants at the queue-timeout/cancellation boundary; balance Redis
+  fallback wait roles and expose bounded execution/coordination/cleanup failure telemetry.
+- Cap Redis lease TTL at a finite legacy load timeout and recheck cancellation before guarded
+  publication after evaluating storage predicates and codecs.
+- Add exact load-only keys with `storage = noStorage()`. They share loader admission and execution
+  deadlines with stored keys, bypass storage, and can optionally share overlapping loads locally.
+  The suspending `Kacheable` interface adds a load-only overload. Custom implementations can
+  override it to support load-only keys.
+
 ## 0.3.0-alpha04
 
 - Add `cache(key.many(ids)) { keys, context -> ... }` for selected read-through
