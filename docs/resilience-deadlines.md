@@ -52,6 +52,10 @@ repeated partial ownership attempts. The first deadline reached determines the o
 `maxQueuedLoads` still bounds queue size when configured. Waiting callers release local permits
 before sleeping between unsuccessful Redis ownership attempts.
 
+Catch `com.github.dave08.kacheable.CacheLoadTimeoutException` when a coordination or execution
+budget expires and the caller receives the failure. Queue rejection uses `CacheLoadRejectedException`.
+Caller cancellation and the legacy coroutine timer retain their cancellation exceptions.
+
 Hot reads, explicitly enabled stale recovery reads, on-demand snapshot restoration, startup snapshot
 restoration, snapshot flush, invalidation and other maintenance use their own lifecycles and
 store/client command settings. Guarded partition generation or revision conflicts can start a

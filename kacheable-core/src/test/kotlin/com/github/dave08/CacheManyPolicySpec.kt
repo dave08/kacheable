@@ -20,7 +20,7 @@ import com.github.dave08.kacheable.partitioned
 import com.github.dave08.kacheable.returns
 import com.github.dave08.kacheable.store.InMemoryKacheableStore
 import com.github.dave08.kacheable.store.KacheableStore
-import com.github.dave08.kacheable.internal.CacheLoadTimeoutException
+import com.github.dave08.kacheable.CacheLoadTimeoutException
 import de.infix.testBalloon.framework.core.testSuite
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope

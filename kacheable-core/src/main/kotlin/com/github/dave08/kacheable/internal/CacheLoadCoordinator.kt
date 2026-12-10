@@ -1005,4 +1005,5 @@ private class CacheExecutionContext(
     companion object Key : CoroutineContext.Key<CacheExecutionContext>
 }
 
-class CacheLoadTimeoutException(message: String) : RuntimeException(message)
+// Keep emitting this subclass so existing JVM callers can still catch the original type.
+class CacheLoadTimeoutException(message: String) : com.github.dave08.kacheable.CacheLoadTimeoutException(message)

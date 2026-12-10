@@ -74,6 +74,9 @@ data class LoadConcurrencySettings(
     val overrides: Map<LoadConcurrencyGroup, LoadConcurrencyConfig> = emptyMap(),
 )
 
+/** A suspending cache load exhausted its coordination or execution budget. */
+open class CacheLoadTimeoutException(message: String) : RuntimeException(message)
+
 class CacheLoadRejectedException(message: String) : RuntimeException(message)
 
 /** A suspending loader or its descendant requested admission that the loader already holds. */

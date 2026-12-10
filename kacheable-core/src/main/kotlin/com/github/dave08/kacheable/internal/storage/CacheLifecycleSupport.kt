@@ -10,7 +10,7 @@ import com.github.dave08.kacheable.CacheReadAttempt
 import com.github.dave08.kacheable.CacheRefreshPolicy
 import com.github.dave08.kacheable.LoadConcurrencyGroup
 import com.github.dave08.kacheable.internal.CacheLoadCoordinator
-import com.github.dave08.kacheable.internal.CacheLoadTimeoutException
+import com.github.dave08.kacheable.CacheLoadTimeoutException
 import com.github.dave08.kacheable.internal.ObservationContext
 import com.github.dave08.kacheable.internal.OperationObservation
 import com.github.dave08.kacheable.store.KacheableStore

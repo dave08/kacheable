@@ -1,6 +1,7 @@
 package com.github.dave08.kacheable.internal
 
 import com.github.dave08.kacheable.*
+import com.github.dave08.kacheable.CacheLoadTimeoutException
 import com.github.dave08.kacheable.internal.snapshot.CacheSnapshotCoordinator
 import com.github.dave08.kacheable.internal.storage.CachedValue
 import com.github.dave08.kacheable.internal.storage.SelectedEntryStorage

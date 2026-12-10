@@ -6,7 +6,7 @@ import com.github.dave08.kacheable.SingleFlightMode
 import com.github.dave08.kacheable.cache
 import com.github.dave08.kacheable.cacheKey
 import com.github.dave08.kacheable.exact
-import com.github.dave08.kacheable.internal.CacheLoadTimeoutException
+import com.github.dave08.kacheable.CacheLoadTimeoutException
 import com.github.dave08.kacheable.noStorage
 import com.github.dave08.kacheable.redis.RedisKacheableStore
 import com.github.dave08.kacheable.returns
