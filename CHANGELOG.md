@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Combine telemetry destinations with `CacheTelemetry.combine`. One destination failing no longer
+  prevents delivery to other destinations in the composite.
+- Add optional [Micrometer and OpenTelemetry modules](docs/telemetry-and-tracing.md#optional-adapters)
+  with configurable latency buckets, span events, optional hit summaries and resilience diagnostics.
+- Compare exporter overhead using the [telemetry acceptance profile](benchmarks/acceptance/README.md#telemetry).
+
 ## 0.3.0-alpha05
 
 - Bound suspending builds by default: one-minute owned execution, 30-second cumulative

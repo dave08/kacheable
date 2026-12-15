@@ -957,8 +957,9 @@ arguments, payloads, returned values, or failures. Use `telemetry.snapshots(inte
 periodic `Flow`; callers that need a `StateFlow` can apply `stateIn` with an application-owned
 scope. `reset(resetIdentifiers = true)` is available for isolated local diagnostic sessions.
 
-The same `CacheTelemetry` contract can back future Micrometer or tracing adapters. With the default
-`NoopCacheTelemetry`, Kacheable does not create diagnostic events or read stage timers.
+The working tree also includes optional [Micrometer and OpenTelemetry adapters](docs/telemetry-and-tracing.md#optional-adapters)
+and `CacheTelemetry.combine(...)`. These additions are unreleased. They are independent of the
+storage backend. With the default `NoopCacheTelemetry`, Kacheable skips diagnostic events and timers.
 
 ## Raw Escape Hatch
 

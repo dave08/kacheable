@@ -4,6 +4,70 @@ Kacheable exposes backend-neutral `CacheTelemetry` callbacks. An application ada
 whether to turn them into metrics, trace events, or spans. The library does not create an
 OpenTelemetry SDK or export traces to Tempo.
 
+## Optional adapters
+
+The adapters and `CacheTelemetry.combine` are unreleased. For a source build, depend on
+`project(":kacheable-micrometer")`, `project(":kacheable-opentelemetry")` or both.
+Each module exposes the core API and its instrumentation API. The application supplies
+the registry, tracing SDK, context propagation and exporters. Core requires none of them.
+
+```kotlin
+import com.github.dave08.kacheable.CacheTelemetry
+import com.github.dave08.kacheable.InMemoryCacheTelemetry
+import com.github.dave08.kacheable.Kacheable
+import com.github.dave08.kacheable.micrometer.MicrometerCacheTelemetry
+import com.github.dave08.kacheable.opentelemetry.OpenTelemetryCacheTelemetry
+
+val telemetry = CacheTelemetry.combine(
+    if (diagnosticsEnabled) InMemoryCacheTelemetry() else null,
+    MicrometerCacheTelemetry(registry),
+    OpenTelemetryCacheTelemetry(),
+)
+val cache = Kacheable(store, telemetry = telemetry)
+```
+
+Composition ignores nulls and `NoopCacheTelemetry`. Zero destinations return the no-op singleton,
+one returns that same destination. With several destinations, each callback runs in order.
+Failures in a destination are isolated, including during startup, maintenance and completion.
+The first available operation ID and correlation ID are selected independently. Callbacks run
+on the caller's thread, so keep them quick. Use one adapter instance per registry.
+
+### Micrometer
+
+Use a fixed set of cache names and concurrency groups. Meters are retained by label set for
+the life of the adapter. Cache arguments, payloads and correlation IDs never become labels.
+Operation metrics use `cache`, `storage` and `concurrency_group` plus the applicable stage labels.
+Maintenance uses `cache`, `storage`, `operation` and `result`.
+
+| Micrometer names under `kacheable.cache.` | Measurement |
+| --- | --- |
+| `operations`, `operation` | Caller outcome counter and duration |
+| `loads`, `load`, `load.waits`, `load.wait` | Loader and wait counts and durations |
+| `storage.reads`, `storage.read`, `storage.writes`, `storage.write` | Store counts and durations |
+| `loads.active`, `load.waits.active` | Currently active stages |
+| `load.observation.age`, `load.wait.observation.age` | Busy observation duration, an upper bound for overlapping stages |
+| `partition.conflicts` | Conflicts by attempt and retry decision |
+| `resilience.failures` | Failures by stage and result, including cleanup after success |
+| `maintenance`, `maintenance.operation`, `maintenance.affected.entries` | Count, duration and affected entries |
+
+Micrometer adds backend-specific units and suffixes. For example, Prometheus exposes
+`kacheable_cache_operations_total` and `kacheable_cache_operation_seconds_count`.
+Operation and load timers default to 1, 3, 5 and 10 second SLO buckets. Pass
+`latencySlo = listOf(java.time.Duration.ofMillis(100))` for a custom boundary or
+`latencySlo = emptyList()` to omit explicit buckets. Registry filters still apply.
+
+### OpenTelemetry
+
+The adapter emits `cache.operation`, `cache.wait`, `cache.load`, `cache.partition.conflict`
+and `cache.resilience.failure` events only on the originating recording span. It skips
+background loader completion and ignores unrelated or ended spans. No span is created
+for an untraced call. Durations are in `cache.duration_ns`.
+
+For high-volume reads, pass a `ContextKey` for an application-owned `CacheHitSummary`
+to the adapter. Propagate that value with the span and flush it at the end of the scope.
+A hit event is omitted only if the same summary is still active and `recordHit` returns
+true. Other outcomes retain individual events.
+
 ## What the hooks explain
 
 | Hook | Diagnostic question |
@@ -26,8 +90,7 @@ partition waits, sibling reads, conflicts and `resilienceFailures` counts by sta
 
 ## Connecting an application to Tempo
 
-An application that already propagates OpenTelemetry context and exports OTLP can implement
-`CacheTelemetry` in its existing tracing adapter. Two useful approaches are:
+For applications that propagate OpenTelemetry context and export OTLP, choose an approach based on trace volume.
 
 - Add cache events to the active request span. This keeps high-volume cache hits inexpensive;
   aggregate hits when recording an event per entry would overwhelm the trace.
