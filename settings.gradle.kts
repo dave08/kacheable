@@ -14,5 +14,7 @@ rootProject.name = "kacheable"
 
 include(":kacheable-core")
 include(":kacheable-lettuce")
+include(":kacheable-micrometer")
+include(":kacheable-opentelemetry")
 
 enableFeaturePreview("TYPESAFE_PROJECT_ACCESSORS")

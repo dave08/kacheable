@@ -11,6 +11,8 @@
             <option value="$PROJECT_DIR$" />
             <option value="$PROJECT_DIR$/kacheable-core" />
             <option value="$PROJECT_DIR$/kacheable-lettuce" />
+            <option value="$PROJECT_DIR$/kacheable-micrometer" />
+            <option value="$PROJECT_DIR$/kacheable-opentelemetry" />
           </set>
         </option>
       </GradleProjectSettings>
