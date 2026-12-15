@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the working tree with a release tag using identical stored-cache workloads."""
+"""Compare the working tree with a release tag using identical cache workloads."""
 import argparse
 from contextlib import contextmanager, nullcontext
 import math
@@ -14,7 +14,11 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
-SUITES = {"memory": "DeadlineMemoryPerformanceSpec", "redis": "DeadlineRedisPerformanceSpec"}
+SUITES = {
+    "memory": "DeadlineMemoryPerformanceSpec",
+    "redis": "DeadlineRedisPerformanceSpec",
+    "telemetry": "TelemetryPerformanceSpec",
+}
 REDIS_PORT_ENV = "KACHEABLE_PERFORMANCE_REDIS_PORT"
 REDIS_MARKER_ENV = "KACHEABLE_PERFORMANCE_REDIS_MARKER"
 REDIS_RUN_ENV = "KACHEABLE_PERFORMANCE_REDIS_RUN"
@@ -108,12 +112,16 @@ def benchmark_environment(redis, sequence):
     return environment
 
 
-def measure(checkout, profiles, log, redis, sequence):
+def measure(checkout, profiles, log, redis, sequence, reference_adapters=None):
     command = [
         "./gradlew", ":kacheable-lettuce:test", "--rerun", "--no-build-cache",
         "--console=plain", "--init-script", str(ROOT / "benchmarks/performance.init.gradle"),
         f"-PperformanceSourceDir={ROOT / 'benchmarks/acceptance'}", "-PperformanceAcceptanceSession=true",
     ]
+    if "telemetry" in profiles:
+        command.append(f"-PtelemetryWorkload={ROOT / 'benchmarks/telemetry'}")
+        if reference_adapters:
+            command.append(f"-PtelemetryReference={reference_adapters}")
     for profile in profiles:
         command.extend(["--tests", f"*{SUITES[profile]}*"])
     print(f"Measuring {checkout.name}, log {log}", flush=True)
@@ -185,8 +193,10 @@ def compare(pairs, max_slowdown):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", default="0.3.0-alpha04", help="local release tag or commit")
+    parser.add_argument("--baseline", default="0.3.0-alpha05", help="local release tag or commit")
     parser.add_argument("--profile", choices=[*SUITES, "all"], default="all")
+    parser.add_argument("--baseline-telemetry-source", type=Path, metavar="DIR",
+                        help="Kotlin adapter fixture for baselines predating the optional modules")
     parser.add_argument("--pairs", type=int, default=2, help="alternate baseline/candidate order between pairs")
     parser.add_argument("--max-slowdown", type=float, default=15, help="percent slower in every pair")
     parser.add_argument("--redis-server", metavar="PATH",
@@ -208,6 +218,17 @@ def main():
         subprocess.run(["git", "archive", "-o", str(archive), revision], cwd=ROOT, check=True)
         subprocess.run(["tar", "-xf", str(archive)], cwd=baseline, check=True)
         archive.unlink()
+        reference = args.baseline_telemetry_source
+        if reference:
+            reference = reference.resolve(strict=True)
+            if not reference.is_dir() or "telemetry" not in profiles:
+                parser.error("Use --baseline-telemetry-source DIR with --profile telemetry or all")
+        elif "telemetry" in profiles and not (baseline / "kacheable-micrometer").is_dir():
+            if args.profile == "telemetry":
+                parser.error("This baseline needs --baseline-telemetry-source DIR to supply its adapters")
+            print("Baseline predates adapters. Running stored workloads only. "
+                  "Supply --baseline-telemetry-source DIR for the telemetry comparison.", flush=True)
+            profiles.remove("telemetry")
         redis_context = nullcontext()
         if "redis" in profiles:
             redis_context = native_redis(args.redis_server) if args.redis_server else shared_redis()
@@ -217,7 +238,10 @@ def main():
                 if index % 2:
                     order.reverse()
                 rows = {
-                    role: measure(path, profiles, logs / f"{index + 1}-{role}.log", redis, index * 2 + position)
+                    role: measure(
+                        path, profiles, logs / f"{index + 1}-{role}.log", redis, index * 2 + position,
+                        reference if role == "baseline" else None,
+                    )
                     for position, (role, path) in enumerate(order)
                 }
                 pairs.append((rows["baseline"], rows["candidate"]))

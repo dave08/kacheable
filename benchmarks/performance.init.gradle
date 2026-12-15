@@ -7,6 +7,22 @@ allprojects {
                 // The benchmark suites explicitly set real clocks on both revisions.
                 kotlin.sourceSets.test.kotlin.exclude('kacheable/RedisTestSession.kt')
             }
+            def telemetry = rootProject.findProperty('telemetryWorkload')
+            if (telemetry) {
+                def reference = rootProject.findProperty('telemetryReference')
+                kotlin.sourceSets.test.kotlin.srcDir(new File(telemetry, "workload"))
+                kotlin.sourceSets.test.kotlin.srcDir(reference ?: new File(telemetry, "adapters"))
+                // Pin the SDKs for both sides, including releases without version catalog entries.
+                dependencies {
+                    testImplementation "io.micrometer:micrometer-registry-prometheus:1.15.4"
+                    testImplementation "io.opentelemetry:opentelemetry-sdk:1.54.1"
+                    testImplementation "io.opentelemetry:opentelemetry-extension-kotlin:1.54.1"
+                    if (!reference) {
+                        testImplementation project(':kacheable-micrometer')
+                        testImplementation project(':kacheable-opentelemetry')
+                    }
+                }
+            }
             tasks.withType(Test).configureEach {
                 testLogging.showStandardStreams = true
                 maxParallelForks = 1
