@@ -14,6 +14,30 @@ fun interface CacheTelemetry {
     fun begin(operation: CacheOperation): CacheObservation
 
     fun maintenance(event: CacheMaintenanceEvent) = Unit
+
+    companion object {
+        /**
+         * Sends observations to each enabled delegate in argument order.
+         *
+         * Null and [NoopCacheTelemetry] delegates are ignored. With multiple delegates, an exception
+         * from one delegate does not prevent the others from observing the operation. The combined
+         * observation exposes the first available operation and correlation IDs in delegate order.
+         * A single enabled delegate is returned as-is.
+         */
+        @JvmStatic
+        fun combine(vararg delegates: CacheTelemetry?): CacheTelemetry {
+            val enabled = buildList {
+                for (delegate in delegates) {
+                    if (delegate != null && delegate !== NoopCacheTelemetry) add(delegate)
+                }
+            }
+            return when (enabled.size) {
+                0 -> NoopCacheTelemetry
+                1 -> enabled[0]
+                else -> CompositeCacheTelemetry(enabled)
+            }
+        }
+    }
 }
 
 /**
@@ -322,6 +346,106 @@ private class SafeCacheObservation(
         }
     }
 }
+
+/**
+ * Each destination is protected independently. The runtime can use this composite directly.
+ */
+internal class CompositeCacheTelemetry(
+    private val delegates: List<CacheTelemetry>,
+) : CacheTelemetry {
+    override fun begin(operation: CacheOperation): CacheObservation {
+        var first: CacheObservation? = null
+        var observations: ArrayList<CacheObservation>? = null
+        for (index in delegates.indices) {
+            val observation = safelyOrNull { delegates[index].begin(operation) }
+            if (observation == null || observation === NoopCacheObservation) continue
+
+            val previous = first
+            if (previous == null) {
+                first = observation
+            } else {
+                val active = observations ?: ArrayList<CacheObservation>(delegates.size).also {
+                    it.add(previous)
+                    observations = it
+                }
+                active.add(observation)
+            }
+        }
+        return when {
+            observations != null -> CompositeCacheObservation(observations)
+            first != null -> SafeCacheObservation(first)
+            else -> NoopCacheObservation
+        }
+    }
+
+    override fun maintenance(event: CacheMaintenanceEvent) {
+        for (index in delegates.indices) {
+            safelyOrNull { delegates[index].maintenance(event) }
+        }
+    }
+}
+
+private class CompositeCacheObservation(
+    private val delegates: List<CacheObservation>,
+) : CacheResilienceObservation {
+    override val operationId: CacheOperationId?
+        get() = firstValue { it.operationId }
+
+    override val correlationId: String?
+        get() = firstValue { it.correlationId }
+
+    override fun storageRead(attempt: CacheReadAttempt, result: CacheReadResult, durationNanos: Long) =
+        notifyEach { it.storageRead(attempt, result, durationNanos) }
+
+    override fun loadWaitStarted(reason: CacheWaitReason, role: CacheLoadRole) =
+        notifyEach { it.loadWaitStarted(reason, role) }
+
+    override fun loadWait(reason: CacheWaitReason, role: CacheLoadRole, durationNanos: Long) =
+        notifyEach { it.loadWait(reason, role, durationNanos) }
+
+    override fun loaderStarted(trigger: CacheLoadTrigger, execution: CacheExecution) =
+        notifyEach { it.loaderStarted(trigger, execution) }
+
+    override fun loaderCompleted(
+        trigger: CacheLoadTrigger,
+        execution: CacheExecution,
+        result: CacheLoadResult,
+        durationNanos: Long,
+    ) = notifyEach { it.loaderCompleted(trigger, execution, result, durationNanos) }
+
+    override fun storageWrite(result: CacheWriteResult, durationNanos: Long) =
+        notifyEach { it.storageWrite(result, durationNanos) }
+
+    override fun partitionConflict(attempt: Int, willRetry: Boolean) =
+        notifyEach { it.partitionConflict(attempt, willRetry) }
+
+    override fun resilienceFailure(stage: CacheResilienceStage, result: CacheResilienceResult) =
+        notifyEach { (it as? CacheResilienceObservation)?.resilienceFailure(stage, result) }
+
+    override fun complete(result: CacheOperationResult, durationNanos: Long) =
+        notifyEach { it.complete(result, durationNanos) }
+
+    private inline fun notifyEach(callback: (CacheObservation) -> Unit) {
+        for (index in delegates.indices) {
+            safelyOrNull { callback(delegates[index]) }
+        }
+    }
+
+    private inline fun <T> firstValue(value: (CacheObservation) -> T?): T? {
+        for (index in delegates.indices) {
+            val available = safelyOrNull { value(delegates[index]) }
+            if (available != null) return available
+        }
+        return null
+    }
+}
+
+private inline fun <T> safelyOrNull(block: () -> T): T? =
+    try {
+        block()
+    } catch (_: Throwable) {
+        null
+    }
 
 internal fun CacheStorage.toTelemetryKind(): CacheStorageKind = when (this) {
     CacheStorage.String -> CacheStorageKind.String

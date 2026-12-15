@@ -23,6 +23,7 @@ import com.github.dave08.kacheable.CacheWaitReason
 import com.github.dave08.kacheable.CacheWriteResult
 import com.github.dave08.kacheable.NoopCacheObservation
 import com.github.dave08.kacheable.NoopCacheTelemetry
+import com.github.dave08.kacheable.CompositeCacheTelemetry
 import com.github.dave08.kacheable.LoadConcurrencyGroup
 import com.github.dave08.kacheable.SafeCacheTelemetry
 import java.util.concurrent.atomic.AtomicBoolean
@@ -36,7 +37,9 @@ internal class CacheTelemetryRuntime(
     telemetry: CacheTelemetry,
     private val correlationProvider: CacheCorrelationProvider?,
 ) {
-    private val telemetry = if (telemetry === NoopCacheTelemetry) telemetry else SafeCacheTelemetry(telemetry)
+    private val telemetry =
+        if (telemetry === NoopCacheTelemetry || telemetry is CompositeCacheTelemetry) telemetry
+        else SafeCacheTelemetry(telemetry)
     private val blockingParent = ThreadLocal<OperationObservation?>()
 
     val enabled: Boolean
