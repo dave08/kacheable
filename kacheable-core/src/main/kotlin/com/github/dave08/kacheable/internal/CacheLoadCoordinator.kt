@@ -671,8 +671,8 @@ internal class CacheLoadCoordinator(
         initialMiss: Boolean = false,
         loadRechecks: Boolean = false,
     ): R {
-        var redisWaitStarted = false
-        var redisWaitDurationNanos = 0L
+        var waiting = false
+        var pollDurationNanos = 0L
         var recheck = !initialMiss
         try {
             while (true) {
@@ -687,6 +687,10 @@ internal class CacheLoadCoordinator(
                     // Capture ownership inside the timed block, so a timeout at its return cannot lose it.
                     attempt.wait { store.tryAcquireDistributedLoadLease(key, attempt.lockLease).also { lease = it } }
                     if (lease != null) {
+                        if (waiting) {
+                            waiting = false
+                            observation.event(redisWaitCompleted(pollDurationNanos))
+                        }
                         return withPermitContext(permit) {
                             if (loadRechecks) loadAndSave()
                             else attempt.execute { readCached() } ?: loadAndSave()
@@ -696,28 +700,20 @@ internal class CacheLoadCoordinator(
                     permit?.release()
                     attempt.cleanup(listOfNotNull(lease))
                 }
-                if (observation.enabled && !redisWaitStarted) {
+                if (observation.enabled && !waiting) {
                     // Only the poll intervals count. Lease attempts, rechecks and admission have their own timing.
-                    observation.event {
-                        CacheEvent.WaitStarted(CacheWaitReason.RedisSingleFlight, CacheLoadRole.Joiner)
-                    }
-                    redisWaitStarted = true
+                    observation.event(redisWaitStarted)
+                    waiting = true
                 }
-                val pollStarted = if (observation.enabled) System.nanoTime() else 0L
+                val pollStarted = if (waiting) System.nanoTime() else 0L
                 try {
                     attempt.wait { delay(DefaultDistributedPollInterval) }
                 } finally {
-                    if (observation.enabled) redisWaitDurationNanos += elapsedSince(pollStarted)
+                    if (waiting) pollDurationNanos += elapsedSince(pollStarted)
                 }
             }
         } finally {
-            if (redisWaitStarted) {
-                observation.event {
-                    CacheEvent.WaitCompleted(
-                        CacheWaitReason.RedisSingleFlight, CacheLoadRole.Joiner, redisWaitDurationNanos.coerceAtLeast(0L),
-                    )
-                }
-            }
+            if (waiting) observation.event(redisWaitCompleted(pollDurationNanos))
         }
     }
 
@@ -736,15 +732,10 @@ internal class CacheLoadCoordinator(
                     "does not implement DistributedSingleFlightStore.",
             )
 
-        var loaderDurationNanos = 0L
-        var loaderExecuted = false
-        val waitStarted = TimeSource.Monotonic.markNow()
-        if (observation.enabled) {
-            observation.event {
-                CacheEvent.WaitStarted(CacheWaitReason.RedisSingleFlight, CacheLoadRole.Joiner)
-            }
-        }
-        val started = if (observation.enabled) System.nanoTime() else 0L
+        var ownershipTransferred = false
+        val coordinationStarted = TimeSource.Monotonic.markNow()
+        if (observation.enabled) observation.event(redisWaitStarted)
+        val waitStarted = if (observation.enabled) System.nanoTime() else 0L
         return try {
             val result = distributedStore.runWithDistributedSingleFlight(
                 key = key,
@@ -755,29 +746,24 @@ internal class CacheLoadCoordinator(
                 loadAndSave = {
                     // The compatibility SPI runs its own wait loop. Do not reset the remaining
                     // coordination allowance when that loop hands ownership to local admission.
-                    attempt.accountDistributedWait(waitStarted.elapsedNow())
-                    loaderExecuted = true
-                    if (!observation.enabled) loadAndSave() else {
-                        val loaderStarted = System.nanoTime()
-                        try { loadAndSave() }
-                        finally { loaderDurationNanos = elapsedSince(loaderStarted) }
-                    }
+                    attempt.accountDistributedWait(coordinationStarted.elapsedNow())
+                    ownershipTransferred = true
+                    observation.event { redisWaitCompleted(elapsedSince(waitStarted)) }
+                    loadAndSave()
                 },
             )
-            if (!loaderExecuted) attempt.accountDistributedWait(waitStarted.elapsedNow())
+            if (!ownershipTransferred) attempt.accountDistributedWait(coordinationStarted.elapsedNow())
             result
         } finally {
-            if (observation.enabled) {
-                val duration = (elapsedSince(started) - loaderDurationNanos).coerceAtLeast(0L)
-                observation.event {
-                    CacheEvent.WaitCompleted(CacheWaitReason.RedisSingleFlight, CacheLoadRole.Joiner, duration)
-                }
-            }
+            if (!ownershipTransferred) observation.event { redisWaitCompleted(elapsedSince(waitStarted)) }
         }
     }
 
     companion object {
         private val DefaultDistributedPollInterval = 50.milliseconds
+        private val redisWaitStarted = CacheEvent.WaitStarted(CacheWaitReason.RedisSingleFlight, CacheLoadRole.Joiner)
+        private fun redisWaitCompleted(durationNanos: Long) =
+            CacheEvent.WaitCompleted(redisWaitStarted.reason, redisWaitStarted.role, durationNanos)
     }
 
     private class LoadLimiter(

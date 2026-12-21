@@ -8,6 +8,7 @@ import com.github.dave08.kacheable.CacheNamingStrategy
 import com.github.dave08.kacheable.KeyPart
 import com.github.dave08.kacheable.PartitionCacheEntryRef
 import com.github.dave08.kacheable.StoredCacheAllRef
+import com.github.dave08.kacheable.internal.BlockingLoadConcurrencyCoordinator
 import com.github.dave08.kacheable.internal.CacheLoadCoordinator
 import com.github.dave08.kacheable.internal.runBlockingObserved
 import com.github.dave08.kacheable.store.KacheableStore
@@ -84,7 +85,7 @@ internal class PartitionCacheRoutes private constructor(
             store: () -> KacheableStore,
             namingStrategy: CacheNamingStrategy,
             coordinator: CacheLoadCoordinator,
-            admission: PartitionLoaderAdmission? = null,
+            blockingAdmission: BlockingLoadConcurrencyCoordinator? = null,
         ): PartitionCacheRoutes {
             val guardedConfigs = configs.filterValues { it.partition != null }
             if (guardedConfigs.isEmpty()) return PartitionCacheRoutes(emptyMap())
@@ -93,7 +94,7 @@ internal class PartitionCacheRoutes private constructor(
                 "Partition contexts require VersionedHashOperations."
             }
             return PartitionCacheRoutes(guardedConfigs.mapValues { (_, config) ->
-                PartitionCacheRuntime(cacheStore, config, backend, namingStrategy, coordinator, admission)
+                PartitionCacheRuntime(cacheStore, config, backend, namingStrategy, coordinator, blockingAdmission)
             })
         }
     }

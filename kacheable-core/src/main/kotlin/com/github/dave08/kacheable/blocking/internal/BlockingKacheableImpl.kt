@@ -37,7 +37,6 @@ import com.github.dave08.kacheable.internal.storage.BlockingTypedStorage
 import com.github.dave08.kacheable.internal.storage.BlockingTypedStorages
 import com.github.dave08.kacheable.internal.storage.hash.BlockingHashMapTypedStorage
 import com.github.dave08.kacheable.internal.storage.hash.PartitionCacheRoutes
-import com.github.dave08.kacheable.internal.storage.hash.PartitionLoaderAdmission
 import com.github.dave08.kacheable.internal.storage.set.BlockingSetTypedStorage
 import com.github.dave08.kacheable.internal.storage.string.BlockingStringTypedStorage
 import com.github.dave08.kacheable.store.CacheCodec
@@ -81,7 +80,7 @@ internal class BlockingKacheableImpl(
         partitionRoutes = PartitionCacheRoutes.create(
             configs, { BlockingPartitionStoreBridge(store) }, namingStrategy,
             CacheLoadCoordinator(CacheResilienceConfig(), LoadConcurrencySettings(), applyBuildBudgets = false),
-            blockingLoaderAdmission(loadCoordinator),
+            blockingAdmission = loadCoordinator,
         ),
         manyRuntime = CacheManyRuntime(
             store = BlockingStoreBridge(store),
@@ -91,7 +90,7 @@ internal class BlockingKacheableImpl(
             coordinator = CacheLoadCoordinator(CacheResilienceConfig(), LoadConcurrencySettings(), applyBuildBudgets = false),
             snapshots = null,
             backgroundScope = { error("Blocking selected-entry loading does not run background work.") },
-            loaderAdmission = blockingLoaderAdmission(loadCoordinator),
+            blockingAdmission = loadCoordinator,
         ),
     )
 
@@ -307,10 +306,4 @@ private fun <K, V, P : KeyPart<K>> CacheLoadContext<K, V, P>.blocking(): Blockin
         override fun enumerateEntries(codec: CacheCodec<K>) = runBlockingObserved { context.enumerateEntries(codec) }
         override fun enumerateKeys(codec: CacheCodec<K>) = runBlockingObserved { context.enumerateKeys(codec) }
     }
-}
-
-private fun blockingLoaderAdmission(
-    loadCoordinator: BlockingLoadConcurrencyCoordinator,
-): PartitionLoaderAdmission = PartitionLoaderAdmission { cacheName, group, observation, block ->
-    loadCoordinator.withPermit(cacheName, group, observation) { runBlockingObserved { block() } }
 }

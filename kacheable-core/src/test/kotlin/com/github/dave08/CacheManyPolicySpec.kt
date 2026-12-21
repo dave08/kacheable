@@ -6,9 +6,15 @@ import com.github.dave08.kacheable.CacheMissPolicy
 import com.github.dave08.kacheable.CacheOutcome
 import com.github.dave08.kacheable.CacheRefreshPolicy
 import com.github.dave08.kacheable.CacheResilienceConfig
+import com.github.dave08.kacheable.CacheStep
 import com.github.dave08.kacheable.Kacheable
 import com.github.dave08.kacheable.KeyPart
+import com.github.dave08.kacheable.NoObservation
+import com.github.dave08.kacheable.ObservationBinding
+import com.github.dave08.kacheable.Observer
 import com.github.dave08.kacheable.SingleFlightMode
+import com.github.dave08.kacheable.SpanBody
+import com.github.dave08.kacheable.SpanDescriptor
 import com.github.dave08.kacheable.cache
 import com.github.dave08.kacheable.cacheKey
 import com.github.dave08.kacheable.exact
@@ -29,9 +35,11 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.withContext
 import kotlin.test.assertEquals
-import kotlin.test.assertIs
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 val CacheManyPolicySpec by testSuite {
     testFixture { ManyRefreshFixture() } asContextForEach {
@@ -221,23 +229,30 @@ val CacheManyPolicySpec by testSuite {
         assertEquals(SongLike.DISLIKE, cache.cache(reactions(2)) { error("classification was not shared") })
     }
 
-    test("batch load contexts expire when their loader attempt returns") {
+    test("batch load contexts expire before the observer finishes the loader span") {
         val cache = Kacheable(InMemoryKacheableStore())
         val values = cacheKey("many-context-policy", returns<String>(), exact(keyPart<Int>("id")))
         lateinit var escaped: CacheLoadContext<Int, String, KeyPart<Int>>
-
-        cache.cache(values.many(1)) { _, context ->
-            escaped = context
-            mapOf(1 to "one")
+        var checked = false
+        val observer = object : Observer by NoObservation {
+            override suspend fun <T> span(descriptor: SpanDescriptor, block: SpanBody<T>): T {
+                val result = block(this)
+                if (descriptor is CacheStep.Load) {
+                    assertFailsWith<IllegalStateException> { escaped.entry(2) }
+                    checked = true
+                }
+                return result
+            }
         }
 
-        val failure = try {
-            escaped.entry(2)
-            null
-        } catch (error: Throwable) {
-            error
+        withContext(ObservationBinding(observer)) {
+            cache.cache(values.many(1)) { _, context ->
+                escaped = context
+                mapOf(1 to "one")
+            }
         }
-        assertIs<IllegalStateException>(failure)
+        assertTrue(checked)
+        assertFailsWith<IllegalStateException> { escaped.entry(2) }
     }
 }
 

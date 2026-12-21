@@ -3,7 +3,6 @@ allprojects {
         if (project.name == 'kacheable-lettuce') {
             def sourceDirectory = rootProject.file(rootProject.findProperty('performanceSourceDir') ?: 'benchmarks/src')
             kotlin.sourceSets.test.kotlin.srcDir(sourceDirectory)
-            def benchmarkDirectory = rootProject.file(rootProject.findProperty('performanceBenchmarkDir') ?: 'benchmarks')
             def telemetry = rootProject.findProperty('telemetryWorkload')
             if (rootProject.findProperty('performanceAcceptanceSession') == 'true') {
                 // The benchmark suites explicitly set real clocks on both revisions.
@@ -11,12 +10,15 @@ allprojects {
             }
             if (telemetry) {
                 def reference = rootProject.findProperty('telemetryReference')
-                kotlin.sourceSets.test.kotlin.srcDir(new File(rootProject.file(telemetry), "workload"))
-                // The old factory injected telemetry into the cache instead of the request context.
-                if (!rootProject.file('kacheable-core/src/main/kotlin/com/github/dave08/kacheable/Observer.kt').isFile()) {
-                    kotlin.sourceSets.test.kotlin.srcDir(new File(benchmarkDirectory, 'telemetry/bindings/native'))
+                def workload = rootProject.file(telemetry)
+                kotlin.sourceSets.test.kotlin.srcDir(new File(workload, 'workload'))
+                if (rootProject.file('kacheable-core/src/main/kotlin/com/github/dave08/kacheable/Observer.kt').isFile()) {
+                    kotlin.sourceSets.test.kotlin.srcDir(rootProject.file('benchmarks/telemetry/adapters'))
+                } else {
+                    // Legacy releases may have both modules but no benchmark sources.
+                    kotlin.sourceSets.test.kotlin.srcDir(new File(workload, 'bindings/native'))
+                    kotlin.sourceSets.test.kotlin.srcDir(reference ?: new File(workload, 'bindings/modules'))
                 }
-                kotlin.sourceSets.test.kotlin.srcDir(reference ?: rootProject.file("benchmarks/telemetry/adapters"))
                 // Pin the SDKs for both sides, including releases without version catalog entries.
                 dependencies {
                     testImplementation "io.micrometer:micrometer-registry-prometheus:1.15.4"

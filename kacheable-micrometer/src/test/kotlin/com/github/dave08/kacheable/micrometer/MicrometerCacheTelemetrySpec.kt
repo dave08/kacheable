@@ -1,7 +1,6 @@
 package com.github.dave08.kacheable.micrometer
 
 import com.github.dave08.kacheable.*
-import com.github.dave08.kacheable.CacheEvent.Maintenance
 import com.github.dave08.kacheable.CacheEvent.ResilienceFailure
 import com.github.dave08.kacheable.CacheEvent.WaitCompleted
 import com.github.dave08.kacheable.CacheEvent.WaitStarted
@@ -140,12 +139,34 @@ val MicrometerCacheTelemetrySpec by testSuite {
             assertEquals(3.0, timer.totalTime(TimeUnit.SECONDS))
         }
         val flush = CacheStep.Maintenance("c", CacheStorageKind.HashMap, CacheMaintenanceOperation.SnapshotFlush)
-        assertFalse(root.span(flush) { false })
-        assertFailsWith<IllegalStateException> { root.span<Unit>(flush) { error("failed flush") } }
+        root.span(flush) { it.event(CacheMaintenanceResult.Skipped) }
+        assertFailsWith<IllegalStateException> {
+            root.span<Unit>(flush) {
+                it.event(CacheMaintenanceResult.Skipped)
+                error("failed flush")
+            }
+        }
         for (result in listOf("skipped", "failed")) {
             assertEquals(1.0, meters.get(MAINTENANCE_TOTAL).tags("cache", "c", "result", result).counter().count())
         }
+        val restore = flush.copy(operation = CacheMaintenanceOperation.SnapshotRestore)
+        root.span(restore) { it.event(CacheMaintenanceResult.Failed) }
+        val failed = meters.get(MAINTENANCE_TOTAL).tags("operation", "snapshot_restore", "result", "failed")
+        assertEquals(1.0, failed.counter().count())
         assertTrue(meters.find(OPERATIONS_TOTAL).meters().isEmpty())
+    }
+
+    test("overlapping maintenance scopes keep separate outcomes for the same descriptor") {
+        val meters = SimpleMeterRegistry()
+        val root = MicrometerCacheTelemetry(meters).binding.observer
+        val step = CacheStep.Maintenance("shared", CacheStorageKind.HashMap, CacheMaintenanceOperation.SnapshotRestore)
+        root.span(step) { outer ->
+            outer.event(CacheMaintenanceResult.Skipped)
+            root.blockingSpan(step) { it.event(CacheMaintenanceResult.Failed) }
+        }
+        for (result in listOf("skipped", "failed")) {
+            assertEquals(1.0, meters.get(MAINTENANCE_TOTAL).tag("result", result).counter().count())
+        }
     }
 
     test("the registry clock times operations across suspensions") {
@@ -583,26 +604,6 @@ val MicrometerCacheTelemetrySpec by testSuite {
             meters.assertSloBuckets(OPERATION_DURATION, expected = if (slo.isEmpty()) 0 else 2)
             if (slo.isNotEmpty()) assertContains(meters.scrape(), "le=\"0.25\"")
         }
-    }
-
-    test("records maintenance counts and affected entries for registered series") {
-        val meters = SimpleMeterRegistry()
-        val root = MicrometerCacheTelemetry(meters).binding.observer
-        val operation = Maintenance(
-            cacheName = "example",
-            storage = CacheStorageKind.String,
-            operation = CacheMaintenanceOperation.InvalidateEntry,
-            result = CacheMaintenanceResult.Success,
-            durationNanos = 40,
-        )
-        root.event(operation)
-        assertTrue(meters.find(MAINTENANCE_AFFECTED_ENTRIES).meters().isEmpty())
-        root.event(operation.copy(affectedEntries = 2))
-        root.event(operation.copy(affectedEntries = 3))
-
-        assertEquals(3.0, meters.get(MAINTENANCE_TOTAL).tag("operation", "invalidate_entry").counter().count())
-        assertEquals(3L, meters.get(MAINTENANCE_DURATION).timer().count())
-        assertEquals(5.0, meters.get(MAINTENANCE_AFFECTED_ENTRIES).counter().count())
     }
 }
 

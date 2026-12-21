@@ -3,12 +3,15 @@
 package com.github.dave08
 
 import com.github.dave08.kacheable.CacheConfig
+import com.github.dave08.kacheable.CacheMaintenanceResult
 import com.github.dave08.kacheable.CacheMissPolicy
 import com.github.dave08.kacheable.CacheSnapshotPart
 import com.github.dave08.kacheable.CacheSnapshotRef
 import com.github.dave08.kacheable.CacheSnapshotSlot
+import com.github.dave08.kacheable.CacheSnapshotStore
 import com.github.dave08.kacheable.FileCacheSnapshotStore
 import com.github.dave08.kacheable.Kacheable
+import com.github.dave08.kacheable.NoopCacheSnapshotStore
 import com.github.dave08.kacheable.S3CacheSnapshotStore
 import com.github.dave08.kacheable.SnapshotRestore
 import com.github.dave08.kacheable.SnapshotRetention
@@ -24,6 +27,7 @@ import com.github.dave08.kacheable.persistentSnapshot
 import com.github.dave08.kacheable.returns
 import com.github.dave08.kacheable.store.InMemoryKacheableStore
 import de.infix.testBalloon.framework.core.testSuite
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -32,9 +36,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.Serializable
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -127,6 +133,55 @@ val CacheSnapshotSpec by testSuite {
         )
     }
 
+    test("cancellation while restoring the latest snapshot never reads the previous slot") {
+        val reads = mutableListOf<CacheSnapshotSlot>()
+        val snapshots = object : CacheSnapshotStore by NoopCacheSnapshotStore {
+            override suspend fun read(ref: CacheSnapshotRef): ByteArray? {
+                reads += ref.slot
+                if (ref.slot == CacheSnapshotSlot.Latest) throw CancellationException("restore cancelled")
+                return null
+            }
+        }
+        val coordinator = snapshotCoordinator(InMemoryKacheableStore(), snapshots)
+        assertFailsWith<CancellationException> { coordinator.restoreCache("snapshot-cache") }
+        assertEquals(listOf(CacheSnapshotSlot.Latest), reads)
+    }
+
+    test("an absent previous snapshot does not hide a failed latest read") {
+        val snapshots = object : CacheSnapshotStore by NoopCacheSnapshotStore {
+            override suspend fun read(ref: CacheSnapshotRef): ByteArray? {
+                if (ref.slot == CacheSnapshotSlot.Latest) throw IOException("read failed")
+                return null
+            }
+        }
+        val coordinator = snapshotCoordinator(InMemoryKacheableStore(), snapshots)
+        val recorder = CacheRecorder()
+        withTestSpan(recorder) { assertFalse(coordinator.restoreCache("snapshot-cache")) }
+        assertEquals(CacheMaintenanceResult.Failed, recorder.events.single())
+    }
+
+    test("a missing listed chunk fails restoration while an unlisted chunk is skipped") {
+        val snapshots = tempSnapshotStore()
+        seedSnapshot(snapshots, 6, "webp", SnapshotValue(6, "requested"))
+        val missingChunks = object : CacheSnapshotStore by snapshots {
+            override suspend fun read(ref: CacheSnapshotRef): ByteArray? =
+                if (ref.part is CacheSnapshotPart.Chunk) null else snapshots.read(ref)
+        }
+        val coordinator = snapshotCoordinator(
+            InMemoryKacheableStore(), missingChunks, snapshotConfig(SnapshotRestore.BackgroundWithOnDemandChunks),
+        )
+        val recorder = CacheRecorder()
+        withTestSpan(recorder) {
+            assertFalse(coordinator.restoreCache("snapshot-cache"))
+            coordinator.restoreEntry("snapshot-cache", StoreEntryName.Layered("snapshot-cache:6", "webp"))
+            coordinator.restoreEntry("snapshot-cache", StoreEntryName.Layered("snapshot-cache:7", "avif"))
+        }
+        assertEquals(
+            listOf(CacheMaintenanceResult.Failed, CacheMaintenanceResult.Failed, CacheMaintenanceResult.Skipped),
+            recorder.events,
+        )
+    }
+
     test("restore falls back to previous when latest is corrupt") {
         val snapshotStore = tempSnapshotStore()
         val sourceStore = InMemoryKacheableStore()
@@ -146,7 +201,9 @@ val CacheSnapshotSpec by testSuite {
         val targetStore = InMemoryKacheableStore()
         val targetCoordinator = snapshotCoordinator(targetStore, snapshotStore)
 
-        assertTrue(targetCoordinator.restoreCache("snapshot-cache"))
+        val recorder = CacheRecorder()
+        withTestSpan(recorder) { assertTrue(targetCoordinator.restoreCache("snapshot-cache")) }
+        assertEquals(CacheMaintenanceResult.Success, recorder.events.single())
         assertEquals("""{"id":3,"value":"previous"}""", targetStore.hashMap["snapshot-cache:3"]?.get("webp"))
     }
 
@@ -173,7 +230,9 @@ val CacheSnapshotSpec by testSuite {
             config = snapshotConfig(retention = SnapshotRetention.LatestOnly),
         )
 
-        assertFalse(targetCoordinator.restoreCache("snapshot-cache"))
+        val recorder = CacheRecorder()
+        withTestSpan(recorder) { assertFalse(targetCoordinator.restoreCache("snapshot-cache")) }
+        assertEquals(CacheMaintenanceResult.Failed, recorder.events.single())
         assertNull(targetStore.hashMap["snapshot-cache:300"]?.get("webp"))
     }
 
@@ -313,7 +372,7 @@ private fun snapshotConfig(
 
 private fun snapshotCoordinator(
     store: InMemoryKacheableStore,
-    snapshotStore: FileCacheSnapshotStore,
+    snapshotStore: CacheSnapshotStore,
     config: CacheConfig = snapshotConfig(),
 ): CacheSnapshotCoordinator = CacheSnapshotCoordinator(
     store = store,

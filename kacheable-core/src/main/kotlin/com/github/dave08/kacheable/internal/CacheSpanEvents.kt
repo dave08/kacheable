@@ -13,13 +13,6 @@ import com.github.dave08.kacheable.CacheWaitReason
 import com.github.dave08.kacheable.CacheWriteResult
 import com.github.dave08.kacheable.Observer
 
-internal data class StorageRead(val attempt: CacheReadAttempt, val batch: Boolean = false)
-internal data object StorageWrite
-
-private val reads = CacheReadAttempt.entries.map { StorageRead(it) }
-private val batches = CacheReadAttempt.entries.map { StorageRead(it, batch = true) }
-internal val CacheReadAttempt.readStart get() = reads[ordinal]
-internal val CacheReadAttempt.batchReadStart get() = batches[ordinal]
 internal val writeSkipped = CacheEvent.WriteCompleted(CacheWriteResult.Skipped, 0L)
 
 private val backgrounds = CacheLoadTrigger.entries.map { CacheStep.Background(it) }
@@ -40,25 +33,31 @@ internal fun waitStart(reason: CacheWaitReason, role: CacheLoadRole) = waits[rea
 internal fun resilienceFailure(stage: CacheResilienceStage, result: CacheResilienceResult) =
     failures[stage.ordinal][result.ordinal]
 
-internal inline fun <T> Observer.timedEvent(read: StorageRead, block: () -> T): T {
+// A missing versioned read indicates a conflict. An empty result is a valid read.
+internal fun batchReadResult(values: Map<*, *>?): CacheReadResult = when {
+    values == null -> CacheReadResult.Conflict
+    values.isEmpty() -> CacheReadResult.Absent
+    else -> CacheReadResult.Present
+}
+
+internal inline fun <T> Observer.timedRead(
+    attempt: CacheReadAttempt,
+    classify: (T) -> CacheReadResult = { if (it == null) CacheReadResult.Absent else CacheReadResult.Present },
+    block: () -> T,
+): T {
     if (!enabled) return block()
     val start = System.nanoTime()
     var result = CacheReadResult.Failed
     try {
         val value = block()
-        result = when {
-            value == null -> if (read.batch) CacheReadResult.Conflict else CacheReadResult.Absent
-            read.batch && value is Map<*, *> && value.isEmpty() -> CacheReadResult.Absent
-            else -> CacheReadResult.Present
-        }
+        result = classify(value)
         return value
     } finally {
-        event(CacheEvent.ReadCompleted(read.attempt, result, elapsedSince(start)))
+        event(CacheEvent.ReadCompleted(attempt, result, elapsedSince(start)))
     }
 }
 
-@Suppress("UNUSED_PARAMETER")
-internal inline fun <T> Observer.timedEvent(write: StorageWrite, stored: (T) -> Boolean = { true }, block: () -> T): T {
+internal inline fun <T> Observer.timedWrite(stored: (T) -> Boolean = { true }, block: () -> T): T {
     if (!enabled) return block()
     val start = System.nanoTime()
     var result = CacheWriteResult.Failed

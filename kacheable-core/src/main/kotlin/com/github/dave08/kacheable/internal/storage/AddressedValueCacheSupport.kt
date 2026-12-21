@@ -15,11 +15,10 @@ import com.github.dave08.kacheable.blocking.store.BlockingKacheableStore
 import com.github.dave08.kacheable.internal.BlockingLoadConcurrencyCoordinator
 import com.github.dave08.kacheable.internal.CacheLoadCoordinator
 import com.github.dave08.kacheable.internal.CacheResultPolicy
-import com.github.dave08.kacheable.internal.StorageWrite
 import com.github.dave08.kacheable.internal.loaderStart
-import com.github.dave08.kacheable.internal.readStart
 import com.github.dave08.kacheable.internal.snapshot.CacheSnapshotCoordinator
-import com.github.dave08.kacheable.internal.timedEvent
+import com.github.dave08.kacheable.internal.timedRead
+import com.github.dave08.kacheable.internal.timedWrite
 import com.github.dave08.kacheable.internal.writeSkipped
 import com.github.dave08.kacheable.store.CacheCodec
 import com.github.dave08.kacheable.store.KacheableStore
@@ -79,7 +78,7 @@ private suspend inline fun <R> KacheableStore.invokeAtAddressWithCodec(
             null
         },
         readCached = { span, attempt ->
-            val raw = span.timedEvent(attempt.readStart) { readCachedValue(entryName, config) }
+            val raw = span.timedRead(attempt) { readCachedValue(entryName, config) }
             raw?.let { CachedValue(CacheResultPolicy.decodeCachedResult(it, config, codec())) }
         },
         save = { span, result ->
@@ -203,7 +202,7 @@ private fun <R> BlockingKacheableStore.invokeObservedAtAddress(
         } else {
             get(entryName)
         }
-    val raw = observation.timedEvent(CacheReadAttempt.Hot.readStart) { readCachedValue() }
+    val raw = observation.timedRead(CacheReadAttempt.Hot) { readCachedValue() }
 
     raw?.let { value ->
         if (entryName is StoreEntryName.Layered && config?.expiryType == ExpiryType.after_access) {
@@ -239,7 +238,7 @@ private suspend fun KacheableStore.save(
     config: CacheConfig?,
     observation: Observer,
 ) {
-    observation.timedEvent(StorageWrite) {
+    observation.timedWrite {
         currentCoroutineContext().ensureActive()
         if ((config?.expiryType ?: ExpiryType.none) == ExpiryType.none) {
             set(entryName, value)
@@ -258,7 +257,7 @@ private fun BlockingKacheableStore.save(
     config: CacheConfig?,
     observation: Observer,
 ) {
-    observation.timedEvent(StorageWrite) {
+    observation.timedWrite {
         if ((config?.expiryType ?: ExpiryType.none) == ExpiryType.none) {
             set(entryName, value)
         } else {

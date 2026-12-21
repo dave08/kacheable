@@ -27,9 +27,9 @@ import com.github.dave08.kacheable.SinglePartitionAllRef
 import com.github.dave08.kacheable.StoredCacheAllRef
 import com.github.dave08.kacheable.UnresolvedCacheKeyException
 import com.github.dave08.kacheable.coordination
+import com.github.dave08.kacheable.internal.BlockingLoadConcurrencyCoordinator
 import com.github.dave08.kacheable.internal.CacheLoadCoordinator
-import com.github.dave08.kacheable.internal.StorageWrite
-import com.github.dave08.kacheable.internal.batchReadStart
+import com.github.dave08.kacheable.internal.batchReadResult
 import com.github.dave08.kacheable.internal.currentObserver
 import com.github.dave08.kacheable.internal.event
 import com.github.dave08.kacheable.internal.loaderStart
@@ -37,7 +37,8 @@ import com.github.dave08.kacheable.internal.operationStart
 import com.github.dave08.kacheable.internal.storage.CacheEntryNamer
 import com.github.dave08.kacheable.internal.storage.CachedValue
 import com.github.dave08.kacheable.internal.storage.StoreEntryName
-import com.github.dave08.kacheable.internal.timedEvent
+import com.github.dave08.kacheable.internal.timedRead
+import com.github.dave08.kacheable.internal.timedWrite
 import com.github.dave08.kacheable.internal.writeSkipped
 import com.github.dave08.kacheable.maxLoadAttempts
 import com.github.dave08.kacheable.primaryKey
@@ -55,7 +56,7 @@ internal class PartitionCacheRuntime(
     private val backend: VersionedHashOperations,
     namingStrategy: CacheNamingStrategy,
     private val coordinator: CacheLoadCoordinator,
-    private val loaderAdmission: PartitionLoaderAdmission? = null,
+    private val blockingAdmission: BlockingLoadConcurrencyCoordinator? = null,
 ) {
     private val namer = CacheEntryNamer(namingStrategy)
     private val expiry = config.expiry.takeIf { config.expiryType != ExpiryType.none && it.isFinite() }
@@ -216,21 +217,14 @@ internal class PartitionCacheRuntime(
         private suspend fun loadOnDemand(keys: List<K>, generation: String): Map<K, CachedValue<V>> {
             val keysByFlight = keys.associateBy { key -> flightKey(key, generation) }
             var coordinatedSnapshot: SelectionSnapshot<K, V>? = null
-            val admission: (suspend (suspend () -> Map<String, CachedValue<V>>) -> Map<String, CachedValue<V>>)? =
-                loaderAdmission?.let { gate ->
-                    { load ->
-                        var admitted: Map<String, CachedValue<V>>? = null
-                        gate.run(cacheName, firstRef.entryRef.loadConcurrency, observation) { admitted = load() }
-                        checkNotNull(admitted)
-                    }
-                }
+            val group = firstRef.entryRef.loadConcurrency
             val loaded = coordinator.loadMany(
                 cacheName = cacheName,
                 entryKeys = keysByFlight.keys,
                 store = store,
                 config = config,
                 observation = observation,
-                loadConcurrencyGroup = firstRef.entryRef.loadConcurrency.takeIf { loaderAdmission == null },
+                loadConcurrencyGroup = group.takeIf { blockingAdmission == null },
                 execution = CacheExecution.Foreground,
                 readCached = { flights ->
                     val selected = flights.map(keysByFlight::getValue)
@@ -248,7 +242,9 @@ internal class PartitionCacheRuntime(
                 },
                 coordinationKey = hash.takeIf { config.coordination == CacheCoordination.Partition },
                 initialMiss = true,
-                loadAdmission = admission,
+                loadAdmission = blockingAdmission?.let { gate ->
+                    { load -> gate.withPermit(cacheName, group, observation) { load() } }
+                },
             )
             return loaded.mapKeys { (flight, _) -> keysByFlight.getValue(flight) }
         }
@@ -287,11 +283,8 @@ internal class PartitionCacheRuntime(
 
             val context = context(version)
             val resolved = observation.span(loaderStart(CacheLoadTrigger.Miss, execution)) { step ->
-                val returned = try {
-                    block(missing, context)
-                } finally {
-                    context.close()
-                }
+                val returned = context.use { block(missing, it) }
+                currentCoroutineContext().ensureActive()
                 require(returned.keys.all { it in missing }) {
                     "Selected-entry loader returned a key that was not requested."
                 }
@@ -357,7 +350,7 @@ internal class PartitionCacheRuntime(
                 observation.event(writeSkipped)
                 return resolved.mapValuesTo(linkedMapOf()) { (_, value) -> CachedValue(value, publishVersion.generation) }
             }
-            val result = observation.timedEvent(StorageWrite, stored = { it is HashPublishManyResult.Success && it.publishedFields.isNotEmpty() }) {
+            val result = observation.timedWrite(stored = { it is HashPublishManyResult.Success && it.publishedFields.isNotEmpty() }) {
                 currentCoroutineContext().ensureActive()
                 val publication = if (candidates.size == 1) {
                     val (field, candidate) = candidates.entries.single()
@@ -410,12 +403,11 @@ internal class PartitionCacheRuntime(
             attempt: CacheReadAttempt,
         ): SelectionSnapshot<K, V> {
             val fields = keys.associateBy { field(it) }
-            var snapshot: HashReadSnapshot? = null
-            val raw = observation.timedEvent(attempt.batchReadStart) {
-                backend.readHashSnapshot(hash, expiry, fields.keys.toList()).also { snapshot = it }?.values
+            val snapshot = observation.timedRead(attempt, { batchReadResult(it?.values) }) {
+                backend.readHashSnapshot(hash, expiry, fields.keys.toList())
             } ?: throw PartitionConflict()
-            val version = checkNotNull(snapshot).version
-            val values = raw.map { (field, value) ->
+            val version = snapshot.version
+            val values = snapshot.values.map { (field, value) ->
                 fields.getValue(field) to CachedValue(decodeValue(returnCodec, value), version.generation)
             }.toMap(linkedMapOf())
             return SelectionSnapshot(version, values)
@@ -462,17 +454,17 @@ private class AttemptContext<K, V, P : KeyPart<K>>(
     private val returnCodec: CacheCodec<V>,
     private val address: (CacheEntryRef<*>) -> StoreEntryName.Layered,
     private val observation: Observer,
-) : CacheLoadContext<K, V, P>() {
+) : CacheLoadContext<K, V, P>(), AutoCloseable {
     private val active = AtomicBoolean(true)
     var used = false
 
-    fun close() { active.set(false) }
+    override fun close() { active.set(false) }
 
     suspend fun read(fields: List<String>?, attempt: CacheReadAttempt = CacheReadAttempt.PartitionContext): Map<String, String> {
         check(active.get()) { "Partition context is no longer active; contexts belong to one loader attempt." }
         currentCoroutineContext().ensureActive()
         used = true
-        val values = observation.timedEvent(attempt.batchReadStart) { backend.readHash(hash, version, fields) }
+        val values = observation.timedRead(attempt, ::batchReadResult) { backend.readHash(hash, version, fields) }
             ?: throw PartitionConflict()
         check(active.get()) { "Partition context is no longer active." }
         return values
@@ -505,7 +497,7 @@ private class AttemptContext<K, V, P : KeyPart<K>>(
         check(active.get()) { "Partition context is no longer active." }
         currentCoroutineContext().ensureActive()
         used = true
-        val metadata = observation.timedEvent(CacheReadAttempt.PartitionMetadata.batchReadStart) {
+        val metadata = observation.timedRead(CacheReadAttempt.PartitionMetadata, ::batchReadResult) {
             backend.readHashMetadata(hash, version)
         } ?: throw PartitionConflict()
         check(active.get()) { "Partition context is no longer active." }

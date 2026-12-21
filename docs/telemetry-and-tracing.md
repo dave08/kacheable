@@ -76,10 +76,10 @@ Maintenance uses `cache`, `storage`, `operation` and `result`.
 | `loads`, `load`, `load.waits`, `load.wait` | Loader and wait counts and durations |
 | `storage.reads`, `storage.read`, `storage.writes`, `storage.write` | Store counts and durations |
 | `loads.active`, `load.waits.active` | Currently active stages |
-| `load.observation.age`, `load.wait.observation.age` | Busy observation duration, an upper bound for overlapping stages |
+| `load.observation.age`, `load.wait.observation.age` | Age of the oldest active load or wait |
 | `partition.conflicts` | Conflicts by attempt and retry decision |
 | `resilience.failures` | Failures by stage and result, including cleanup after success |
-| `maintenance`, `maintenance.operation`, `maintenance.affected.entries` | Count, duration and affected entries |
+| `maintenance`, `maintenance.operation` | Count and duration by maintenance outcome |
 
 Micrometer adds backend-specific units and suffixes. For example, Prometheus exposes
 `kacheable_cache_operations_total` and `kacheable_cache_operation_seconds_count`.
@@ -115,6 +115,11 @@ a fresh context without request baggage and reinstalls the combined binding for
 nested cache calls. Event mode omits detached traces. Both modes preserve
 worker cancellation, dispatcher and metrics.
 
+Startup restore and periodic snapshot flush run independently of requests.
+To record them, install a binding on the application scope passed to the cache,
+for example `backgroundScope = appScope + metrics.binding`. On-demand chunk
+restores use the calling coroutine's binding.
+
 ## Reading cache events
 
 A typical miss opens a `CacheOperationDescriptor` scope, reports
@@ -123,26 +128,34 @@ A typical miss opens a `CacheOperationDescriptor` scope, reports
 read can still fail to decode. Only a usable returned value is a `CachedValue`.
 An exception or cancellation overrides any previously recorded outcome.
 
-Storage events carry monotonic elapsed nanoseconds. A skipped write reports
-zero. Micrometer times its own scopes with the registry clock. OpenTelemetry
-uses SDK span timestamps and monotonic durations for events. Redis
-single-flight waits report the sum of polling intervals. The adapter retires the
-active gauge under the starting role and labels elapsed time with the role
-reported on completion.
+Storage events carry monotonic elapsed nanoseconds. A write skipped before I/O
+reports zero. A conditional write that loses a race reports the time spent in
+the store. Micrometer times its own scopes with the registry clock. OpenTelemetry
+uses SDK span timestamps and monotonic durations for events.
+
+Redis lease waits sum the polling intervals. Stores that manage their own
+single-flight loop report elapsed time until handoff or return. The active
+wait ends when the caller acquires ownership, before its loader runs.
+
+Snapshots report a `CacheMaintenanceResult` within the maintenance span. A
+successful restore from either slot counts as success. A missing snapshot is
+skipped. An unrecovered read error or missing chunk listed in a manifest
+counts as a failure. Cancellation stops recovery immediately.
 
 ## Implementing the observer SPI
 
 Install an `ObservationBinding(observer)` in a coroutine or use
 `withBlockingObservation(binding)` on a thread. Only install trusted observers.
 
-- `span` and `blockingSpan` invoke the body once with the child observer.
+- `span` and `blockingSpan` invoke the body once with the child observer
+  unless cancellation prevents entry.
   Preserve the result, failure, cancellation and dispatcher. Never retry a body
   after a recorder failure.
 - `event` receives typed cache facts synchronously. Keep it fast and isolate
   failures in the recorder. Avoid retaining successful cache values.
 - A scope that receives `CacheStep.Background` can outlive its initiating
-  operation. Preserve the worker's job and keep only the parent information
-  needed to start its work.
+  operation. Keep cancellation linked to the worker. A scoped child job is
+  valid. Retain only the parent information needed to start the work.
 
 ## Migrating from 0.3.0-alpha05
 

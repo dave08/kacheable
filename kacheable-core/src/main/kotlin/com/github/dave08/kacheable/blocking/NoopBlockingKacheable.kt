@@ -25,13 +25,8 @@ internal object NoopBlockingKacheable : BlockingKacheable {
         val keys = ref.keys.distinct()
         if (keys.isEmpty()) return emptyMap()
         val context = NoopBlockingLoadContext<K, V, P>(ref.keyPart)
-        val values = try {
-            block(keys, context).toMap().also { result ->
-                require(result.keys.all { it in keys }) { "Batch loader returned an unrequested key." }
-            }
-        } finally {
-            context.close()
-        }
+        val values = context.use { block(keys, it) }.toMap()
+        require(values.keys.all { it in keys }) { "Batch loader returned an unrequested key." }
         return buildMap {
             keys.forEach { key ->
                 if (values.containsKey(key)) put(key, values.getValue(key))
@@ -84,10 +79,10 @@ internal object NoopBlockingKacheable : BlockingKacheable {
 
 private class NoopBlockingLoadContext<K, V, P : KeyPart<K>>(
     override val keyPart: P,
-) : BlockingCacheLoadContext<K, V, P>() {
+) : BlockingCacheLoadContext<K, V, P>(), AutoCloseable {
     private val active = AtomicBoolean(true)
 
-    fun close() {
+    override fun close() {
         active.set(false)
     }
 

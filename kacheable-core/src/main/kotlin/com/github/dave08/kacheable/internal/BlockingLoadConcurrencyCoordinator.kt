@@ -18,13 +18,27 @@ internal class BlockingLoadConcurrencyCoordinator(
     private val limiters = ConcurrentHashMap<String, BlockingLoadLimiter>()
     private val declaredGroupDefaults = ConcurrentHashMap<String, LoadConcurrencyConfig>()
 
-    fun <R> withPermit(
+    // Inlining lets selected-entry loaders run in the blocking bridge's existing coroutine.
+    inline fun <R> withPermit(
         cacheName: String,
         group: LoadConcurrencyGroup?,
         observation: Observer,
         block: () -> R,
     ): R {
-        val resolved = resolve(cacheName, group) ?: return block()
+        val permit = acquire(cacheName, group, observation)
+        try {
+            return block()
+        } finally {
+            permit?.release()
+        }
+    }
+
+    private fun acquire(
+        cacheName: String,
+        group: LoadConcurrencyGroup?,
+        observation: Observer,
+    ): Semaphore? {
+        val resolved = resolve(cacheName, group) ?: return null
         val limiter = limiters.compute(resolved.first) { _, current ->
             (current ?: BlockingLoadLimiter(resolved.first, resolved.second)).also {
                 require(it.config == resolved.second) {
@@ -32,12 +46,7 @@ internal class BlockingLoadConcurrencyCoordinator(
                 }
             }
         }!!
-        val permit = limiter.acquire(observation)
-        try {
-            return block()
-        } finally {
-            permit.release()
-        }
+        return limiter.acquire(observation)
     }
 
     private fun resolve(
@@ -61,8 +70,8 @@ internal class BlockingLoadConcurrencyCoordinator(
         private val semaphore = Semaphore(config.maxConcurrentLoads)
         private val queued = AtomicInteger()
 
-        fun acquire(observation: Observer): BlockingLoadPermit {
-            if (semaphore.tryAcquire()) return BlockingLoadPermit(semaphore)
+        fun acquire(observation: Observer): Semaphore {
+            if (semaphore.tryAcquire()) return semaphore
 
             var acquired = false
             try {
@@ -96,18 +105,12 @@ internal class BlockingLoadConcurrencyCoordinator(
                         queued.decrementAndGet()
                     }
                 }
-                return BlockingLoadPermit(semaphore)
+                return semaphore
             } catch (failure: Throwable) {
                 // The caller cannot release a permit until the wait span has finished.
                 if (acquired) semaphore.release()
                 throw failure
             }
         }
-    }
-
-    private class BlockingLoadPermit(
-        private val semaphore: Semaphore,
-    ) {
-        fun release() = semaphore.release()
     }
 }

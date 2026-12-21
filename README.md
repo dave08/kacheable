@@ -916,6 +916,8 @@ Retention modes:
 
 ## Cache telemetry
 
+The following adapters and binding API are unreleased. They are unavailable in 0.3.0-alpha05.
+
 Core runs without telemetry by default. Install the optional `:kacheable-micrometer`
 and `:kacheable-opentelemetry` adapters independently or together. Share the cache
 and adapters across requests. Bind them at the boundary of a request or job.

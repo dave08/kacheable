@@ -86,7 +86,8 @@ enum class CacheMaintenanceOperation {
     SnapshotFlush,
 }
 
-enum class CacheMaintenanceResult {
+/** Snapshot outcome within [CacheStep.Maintenance]. A thrown failure overrides this result. */
+enum class CacheMaintenanceResult : CacheEvent {
     Success,
     Skipped,
     Failed,
@@ -153,15 +154,6 @@ sealed interface CacheEvent : Event {
     data class WriteCompleted(
         val result: CacheWriteResult,
         val durationNanos: Long,
-    ) : CacheEvent
-
-    data class Maintenance(
-        val cacheName: String,
-        val storage: CacheStorageKind,
-        val operation: CacheMaintenanceOperation,
-        val result: CacheMaintenanceResult,
-        val durationNanos: Long,
-        val affectedEntries: Long? = null,
     ) : CacheEvent
 }
 

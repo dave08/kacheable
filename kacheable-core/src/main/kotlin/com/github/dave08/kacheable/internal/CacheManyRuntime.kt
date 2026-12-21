@@ -19,7 +19,6 @@ import com.github.dave08.kacheable.UnresolvedCacheKeyException
 import com.github.dave08.kacheable.internal.snapshot.CacheSnapshotCoordinator
 import com.github.dave08.kacheable.internal.storage.CachedValue
 import com.github.dave08.kacheable.internal.storage.SelectedEntryStorage
-import com.github.dave08.kacheable.internal.storage.hash.PartitionLoaderAdmission
 import com.github.dave08.kacheable.internal.storage.launchBackgroundLoad
 import com.github.dave08.kacheable.store.KacheableStore
 import java.util.concurrent.atomic.AtomicBoolean
@@ -37,7 +36,7 @@ internal class CacheManyRuntime(
     private val coordinator: CacheLoadCoordinator,
     private val snapshots: CacheSnapshotCoordinator?,
     private val backgroundScope: () -> CoroutineScope,
-    private val loaderAdmission: PartitionLoaderAdmission? = null,
+    private val blockingAdmission: BlockingLoadConcurrencyCoordinator? = null,
 ) {
     suspend fun <K, V, P : KeyPart<K>> load(
         ref: CacheManyRef<K, V, P>,
@@ -89,7 +88,7 @@ internal class CacheManyRuntime(
                         store = store,
                         config = config,
                         observation = observation,
-                        loadConcurrencyGroup = first.loadConcurrency.takeIf { loaderAdmission == null },
+                        loadConcurrencyGroup = first.loadConcurrency.takeIf { blockingAdmission == null },
                         execution = execution,
                         onEntryResolved = { identity, value -> completed[byIdentity.getValue(identity)] = value },
                         onEntryFailure = { identity, error -> entryFailures[byIdentity.getValue(identity)] = error },
@@ -102,24 +101,19 @@ internal class CacheManyRuntime(
                         },
                         loadAndSave = { identities, effectiveExecution ->
                             val requested = identities.map(byIdentity::getValue)
-                            val context = SelectedLoadContext(ref.keyPart) { siblingKeys ->
-                                storage.read(siblingKeys, CacheReadAttempt.PartitionContext, observation)
-                            }
                             suspend fun loadBatch(): Map<K, V> = observation.span(loaderStart(trigger, effectiveExecution)) { step ->
-                                val returned = block(requested, context)
+                                val context = SelectedLoadContext(ref.keyPart) { siblingKeys ->
+                                    storage.read(siblingKeys, CacheReadAttempt.PartitionContext, observation)
+                                }
+                                val returned = context.use { block(requested, it) }
                                 currentCoroutineContext().ensureActive()
                                 returned.toMap().also { loaded ->
                                     require(loaded.keys.all { it in requested }) { "Batch loader returned an unrequested key." }
                                     if (!requested.all(loaded::containsKey)) step.event(LoadIncomplete)
                                 }
                             }
-                            val values = try {
-                                if (loaderAdmission == null) loadBatch() else {
-                                    lateinit var loaded: Map<K, V>
-                                    loaderAdmission.run(first.name, first.loadConcurrency, observation) { loaded = loadBatch() }
-                                    loaded
-                                }
-                            } finally { context.close() }
+                            val values = if (blockingAdmission == null) loadBatch()
+                            else blockingAdmission.withPermit(first.name, first.loadConcurrency, observation) { loadBatch() }
                             currentCoroutineContext().ensureActive()
                             storage.publish(values, storeResultIf, observation)
                             values.forEach { (key, value) -> completed[key] = CachedValue(value) }
@@ -227,9 +221,9 @@ internal class CacheManyRuntime(
 internal class SelectedLoadContext<K, V, P : KeyPart<K>>(
     override val keyPart: P,
     private val read: suspend (List<K>) -> Map<K, CachedValue<V>>,
-) : CacheLoadContext<K, V, P>() {
+) : CacheLoadContext<K, V, P>(), AutoCloseable {
     private val active = AtomicBoolean(true)
-    fun close() { active.set(false) }
+    override fun close() { active.set(false) }
     override suspend fun entry(key: K): CacheEntry<V> {
         val found = entries(listOf(key))
         return if (found.containsKey(key)) CacheEntry.Present(found.getValue(key)) else CacheEntry.Missing

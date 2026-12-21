@@ -6,6 +6,22 @@ import de.infix.testBalloon.framework.core.testSuite
 import kotlin.test.*
 
 val CacheManyResultSpec by testSuite {
+    test("the no-op cache expires a failed batch context before calling the fallback") {
+        val cache = KacheableNoOp()
+        val key = cacheKey("many-noop-fallback", returns<String>(), exact(keyPart<Int>("id")))
+        lateinit var escaped: CacheLoadContext<Int, String, KeyPart<Int>>
+        val policy = CacheMissPolicy.load {
+            assertFailsWith<IllegalStateException> { escaped.entry(2) }
+            "fallback"
+        }
+
+        val result = cache(key.many(1), missPolicy = policy) { _, context ->
+            escaped = context
+            error("loader failed")
+        }
+        assertEquals(mapOf(1 to "fallback"), result)
+    }
+
     test("omitted batch keys receive nullable failure fallbacks without caching those fallbacks") {
         val cache = Kacheable(InMemoryKacheableStore())
         val key = cacheKey("many-null-fallback", returns<String?>(), exact(keyPart<Int>("id")))

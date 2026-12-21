@@ -232,6 +232,7 @@ private suspend fun <R> loadWithPolicy(
             if (trigger == CacheLoadTrigger.Refresh) CacheOutcome.Refreshed else CacheOutcome.Loaded,
         )
     } catch (t: TimeoutCancellationException) {
+        currentCoroutineContext().ensureActive()
         (if (resilience.staleOnTimeout) readCached(observation) else null)
             ?.let { ObservedValue(it.value, CacheOutcome.Stale) }
             ?: onFailure?.invoke(t) ?: throw t

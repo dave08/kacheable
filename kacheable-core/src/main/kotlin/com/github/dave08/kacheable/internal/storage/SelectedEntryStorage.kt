@@ -11,11 +11,11 @@ import com.github.dave08.kacheable.ExpiryType
 import com.github.dave08.kacheable.IsMemberCacheReturn
 import com.github.dave08.kacheable.Observer
 import com.github.dave08.kacheable.internal.CacheResultPolicy
-import com.github.dave08.kacheable.internal.StorageWrite
-import com.github.dave08.kacheable.internal.batchReadStart
+import com.github.dave08.kacheable.internal.batchReadResult
 import com.github.dave08.kacheable.internal.storage.hash.HashMapStorageStrategy
 import com.github.dave08.kacheable.internal.storage.string.StringStorageStrategy
-import com.github.dave08.kacheable.internal.timedEvent
+import com.github.dave08.kacheable.internal.timedRead
+import com.github.dave08.kacheable.internal.timedWrite
 import com.github.dave08.kacheable.internal.writeSkipped
 import com.github.dave08.kacheable.store.KacheableStore
 import com.github.dave08.kacheable.store.StoreMutationScope
@@ -64,10 +64,10 @@ internal class SelectedEntryStorage<K, V>(
 
     suspend fun read(keys: List<K>, attempt: CacheReadAttempt, observation: Observer): Map<K, CachedValue<V>> {
         if (keys.isEmpty()) return emptyMap()
-        return observation.timedEvent(attempt.batchReadStart) { readSelected(keys, attempt) }
+        return observation.timedRead(attempt, ::batchReadResult) { readSelected(keys, attempt) }
     }
 
-    // Inlining this entire suspend function into timedEvent duplicates its state machine and prevents JIT compilation.
+    // Inlining this entire suspend function into timedRead duplicates its state machine and prevents JIT compilation.
     private suspend fun readSelected(keys: List<K>, attempt: CacheReadAttempt): Map<K, CachedValue<V>> {
         val result = linkedMapOf<K, CachedValue<V>>()
         val entries = if (attempt == CacheReadAttempt.PartitionContext) {
@@ -186,7 +186,7 @@ internal class SelectedEntryStorage<K, V>(
             else observation.event(writeSkipped)
         }
         if (writes.isEmpty()) return
-        observation.timedEvent(StorageWrite) {
+        observation.timedWrite {
             currentCoroutineContext().ensureActive()
             store.mutate {
                 writes.forEach { it() }

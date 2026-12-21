@@ -2,9 +2,12 @@
 
 package com.github.dave08.kacheable.internal.snapshot
 
-import com.github.dave08.kacheable.internal.enabled
 import com.github.dave08.kacheable.CacheConfig
 import com.github.dave08.kacheable.CacheMaintenanceOperation
+import com.github.dave08.kacheable.CacheMaintenanceResult
+import com.github.dave08.kacheable.CacheMaintenanceResult.Failed
+import com.github.dave08.kacheable.CacheMaintenanceResult.Skipped
+import com.github.dave08.kacheable.CacheMaintenanceResult.Success
 import com.github.dave08.kacheable.CacheNamingStrategy
 import com.github.dave08.kacheable.CacheSnapshotConfig
 import com.github.dave08.kacheable.CacheSnapshotPart
@@ -14,10 +17,11 @@ import com.github.dave08.kacheable.CacheSnapshotStore
 import com.github.dave08.kacheable.CacheStep
 import com.github.dave08.kacheable.CacheStorageKind
 import com.github.dave08.kacheable.ExpiryType
-import com.github.dave08.kacheable.internal.runBlockingObserved
 import com.github.dave08.kacheable.SnapshotRestore
 import com.github.dave08.kacheable.SnapshotRetention
 import com.github.dave08.kacheable.internal.currentObserver
+import com.github.dave08.kacheable.internal.enabled
+import com.github.dave08.kacheable.internal.runBlockingObserved
 import com.github.dave08.kacheable.internal.storage.CacheEntryNamer
 import com.github.dave08.kacheable.internal.storage.StoreEntryName
 import com.github.dave08.kacheable.primaryKey
@@ -87,42 +91,42 @@ internal class CacheSnapshotCoordinator(
         if (entryName !is StoreEntryName.Layered) return
 
         val chunkId = chunkId(entryName.key, entryName.entry, snapshot.chunkHashLength)
-        val parent = currentObserver()
-        if (!parent.enabled) {
-            restoreChunk(cacheName, chunkId)
-            return
+        snapshotOperation(cacheName, CacheMaintenanceOperation.SnapshotRestore) {
+            restoreChunk(cacheName, chunkId, snapshot.retention)
         }
-        val step = CacheStep.Maintenance(cacheName, CacheStorageKind.HashMap, CacheMaintenanceOperation.SnapshotRestore)
-        parent.span<Boolean>(step) { restoreChunk(cacheName, chunkId) }
     }
 
     suspend fun restoreCache(cacheName: String): Boolean {
-        val config = configs[cacheName] ?: return false
-        if (config.snapshot == null) return false
-
-        suspend fun restore() = restoreFromConfiguredSlots(config) { slot -> restoreCache(cacheName, slot) }
-        val parent = currentObserver()
-        if (!parent.enabled) return restore()
-        val step = CacheStep.Maintenance(cacheName, CacheStorageKind.HashMap, CacheMaintenanceOperation.SnapshotRestore)
-        return parent.span(step) { restore() }
+        val snapshot = configs[cacheName]?.snapshot ?: return false
+        return snapshotOperation(cacheName, CacheMaintenanceOperation.SnapshotRestore) {
+            restoreFromConfiguredSlots(cacheName, snapshot.retention)
+        }
     }
 
     suspend fun flush(cacheName: String): Boolean {
-        val config = configs[cacheName] ?: return false
-        val snapshot = config.snapshot ?: return false
-        val parent = currentObserver()
-        if (!parent.enabled) return flush(cacheName, config, snapshot)
-        val step = CacheStep.Maintenance(cacheName, CacheStorageKind.HashMap, CacheMaintenanceOperation.SnapshotFlush)
-        return parent.span(step) { flush(cacheName, config, snapshot) }
+        val snapshot = configs[cacheName]?.snapshot ?: return false
+        return snapshotOperation(cacheName, CacheMaintenanceOperation.SnapshotFlush) {
+            flush(cacheName, snapshot)
+        }
     }
 
-    private suspend fun flush(
+    private suspend inline fun snapshotOperation(
         cacheName: String,
-        config: CacheConfig,
-        snapshot: com.github.dave08.kacheable.CacheSnapshotConfig,
+        operation: CacheMaintenanceOperation,
+        crossinline work: suspend () -> CacheMaintenanceResult,
     ): Boolean {
+        val parent = currentObserver()
+        if (!parent.enabled) return work() == Success
+        return parent.span(CacheStep.Maintenance(cacheName, CacheStorageKind.HashMap, operation)) { step ->
+            val result = work()
+            step.event(result)
+            result == Success
+        }
+    }
+
+    private suspend fun flush(cacheName: String, snapshot: CacheSnapshotConfig): CacheMaintenanceResult {
         val entries = scanIndexedEntries(cacheName)
-        if (entries.isEmpty()) return false
+        if (entries.isEmpty()) return Skipped
         if (snapshot.retention == SnapshotRetention.LatestAndPrevious) {
             rotateLatestToPrevious(cacheName)
         }
@@ -150,71 +154,64 @@ internal class CacheSnapshotCoordinator(
         )
 
         restoredChunks.remove(cacheName)
-        return true
+        return Success
     }
 
-    private suspend fun restoreCache(cacheName: String, slot: CacheSnapshotSlot): Boolean {
-        val manifest = readManifest(cacheName, slot) ?: return false
-        if (manifest.chunks.isEmpty()) return false
-
-        val records = manifest.chunks.flatMap { chunk ->
-            snapshotStore.read(CacheSnapshotRef(cacheName, slot, CacheSnapshotPart.Chunk(chunk.id)))
-                ?.let(CacheSnapshotCodec::decodeRecords)
-                ?: return false
-        }
-        store.writeHashFields(records, configs[cacheName]?.snapshotExpiry())
-        return true
-    }
-
-    private suspend fun restoreChunk(cacheName: String, chunkId: String): Boolean {
-        val config = configs[cacheName] ?: return false
-        if (isRestored(cacheName, chunkId)) return false
+    private suspend fun restoreChunk(
+        cacheName: String,
+        chunkId: String,
+        retention: SnapshotRetention,
+    ): CacheMaintenanceResult {
+        if (isRestored(cacheName, chunkId)) return Skipped
 
         val lock = chunkLocks.getOrPut("$cacheName:$chunkId") { Mutex() }
         return lock.withLock {
-            if (isRestored(cacheName, chunkId)) return@withLock false
+            if (isRestored(cacheName, chunkId)) return@withLock Skipped
 
-            val restored = restoreFromConfiguredSlots(config) { slot -> restoreChunk(cacheName, slot, chunkId) }
-            if (restored) {
-                markRestored(cacheName, chunkId)
-            }
-            restored
+            val result = restoreFromConfiguredSlots(cacheName, retention, chunkId)
+            if (result == Success) markRestored(cacheName, chunkId)
+            result
         }
     }
 
     private suspend fun restoreFromConfiguredSlots(
-        config: CacheConfig,
-        restore: suspend (CacheSnapshotSlot) -> Boolean,
-    ): Boolean {
-        val latest = runCatching { restore(CacheSnapshotSlot.Latest) }
-        latest.getOrNull()?.let { restored ->
-            if (restored) return true
+        cacheName: String,
+        retention: SnapshotRetention,
+        chunkId: String? = null,
+    ): CacheMaintenanceResult {
+        suspend fun attempt(slot: CacheSnapshotSlot) = try {
+            restoreSlot(cacheName, slot, chunkId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            Failed
         }
 
-        if (config.snapshot?.retention != SnapshotRetention.LatestAndPrevious) {
-            latest.exceptionOrNull()?.let { if (it is CancellationException) throw it }
-            return false
-        }
+        val latest = attempt(CacheSnapshotSlot.Latest)
+        if (latest == Success || retention == SnapshotRetention.LatestOnly) return latest
 
-        val previous = runCatching { restore(CacheSnapshotSlot.Previous) }
-        return previous.getOrElse { previousFailure ->
-            val latestFailure = latest.exceptionOrNull()
-            if (previousFailure is CancellationException) throw previousFailure
-            if (latestFailure is CancellationException) throw latestFailure
-            false
-        }
+        val previous = attempt(CacheSnapshotSlot.Previous)
+        // An absent fallback cannot turn a failed read into a skipped restore.
+        return if (previous == Skipped) latest else previous
     }
 
-    private suspend fun restoreChunk(cacheName: String, slot: CacheSnapshotSlot, chunkId: String): Boolean {
-        val manifest = readManifest(cacheName, slot) ?: return false
-        if (manifest.chunks.none { it.id == chunkId }) return false
+    private suspend fun restoreSlot(
+        cacheName: String,
+        slot: CacheSnapshotSlot,
+        chunkId: String?,
+    ): CacheMaintenanceResult {
+        val manifest = readManifest(cacheName, slot) ?: return Skipped
+        val chunks = if (chunkId == null) manifest.chunks else manifest.chunks.filter { it.id == chunkId }
+        if (chunks.isEmpty()) return Skipped
 
-        val records = snapshotStore.read(CacheSnapshotRef(cacheName, slot, CacheSnapshotPart.Chunk(chunkId)))
-            ?.let(CacheSnapshotCodec::decodeRecords)
-            ?: return false
-
+        // Read every requested chunk before publishing. A missing listed chunk means the slot is incomplete.
+        val records = chunks.flatMap { chunk ->
+            val bytes = snapshotStore.read(CacheSnapshotRef(cacheName, slot, CacheSnapshotPart.Chunk(chunk.id)))
+                ?: return Failed
+            CacheSnapshotCodec.decodeRecords(bytes)
+        }
         store.writeHashFields(records, configs[cacheName]?.snapshotExpiry())
-        return true
+        return Success
     }
 
     private suspend fun rotateLatestToPrevious(cacheName: String) {

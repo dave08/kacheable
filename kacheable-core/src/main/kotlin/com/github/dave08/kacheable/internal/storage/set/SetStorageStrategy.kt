@@ -17,9 +17,7 @@ import com.github.dave08.kacheable.StoredCacheAllRef
 import com.github.dave08.kacheable.blocking.store.BlockingKacheableStore
 import com.github.dave08.kacheable.internal.BlockingLoadConcurrencyCoordinator
 import com.github.dave08.kacheable.internal.CacheLoadCoordinator
-import com.github.dave08.kacheable.internal.StorageWrite
 import com.github.dave08.kacheable.internal.loaderStart
-import com.github.dave08.kacheable.internal.readStart
 import com.github.dave08.kacheable.internal.storage.CacheEntryNamer
 import com.github.dave08.kacheable.internal.storage.CachedValue
 import com.github.dave08.kacheable.internal.storage.classificationInvalidationPlan
@@ -28,7 +26,8 @@ import com.github.dave08.kacheable.internal.storage.invokeCacheLifecycle
 import com.github.dave08.kacheable.internal.storage.keyForClassificationResult
 import com.github.dave08.kacheable.internal.storage.setMembershipEntry
 import com.github.dave08.kacheable.internal.storage.shouldWriteSetMembershipResult
-import com.github.dave08.kacheable.internal.timedEvent
+import com.github.dave08.kacheable.internal.timedRead
+import com.github.dave08.kacheable.internal.timedWrite
 import com.github.dave08.kacheable.internal.writeSkipped
 import com.github.dave08.kacheable.primaryKey
 import com.github.dave08.kacheable.store.KacheableStore
@@ -110,7 +109,7 @@ internal object SetStorageStrategy {
         val member = membershipEntry.requiredMember
         val config = configs[name]
 
-        suspend fun readCached(observation: Observer, attempt: CacheReadAttempt): CachedValue<Boolean>? = observation.timedEvent(attempt.readStart) {
+        suspend fun readCached(observation: Observer, attempt: CacheReadAttempt): CachedValue<Boolean>? = observation.timedRead(attempt) {
             if (store.isSetMember(membershipEntry.membersKey, member)) {
                 if (config?.expiryType == ExpiryType.after_access) store.setExpire(membershipEntry.membersKey, config.expiry)
                 CachedValue(true)
@@ -136,7 +135,7 @@ internal object SetStorageStrategy {
             save = { observation, blockResult ->
                 if (!shouldWriteSetMembershipResult(blockResult, cacheFalse, storeResultIf)) {
                     observation.event(writeSkipped)
-                } else observation.timedEvent(StorageWrite) {
+                } else observation.timedWrite {
                     currentCoroutineContext().ensureActive()
                     store.replaceSetMembership(
                         member = member,
@@ -174,12 +173,12 @@ internal object SetStorageStrategy {
         val member = membershipEntry.requiredMember
         val config = configs[name]
 
-        suspend fun readCached(observation: Observer, attempt: CacheReadAttempt): CachedValue<R>? = observation.timedEvent(attempt.readStart) {
+        suspend fun readCached(observation: Observer, attempt: CacheReadAttempt): CachedValue<R>? = observation.timedRead(attempt) {
             values.forEach { value ->
                 val key = membershipEntry.classifiedKey(valueName(value))
                 if (store.isSetMember(key, member)) {
                     if (config?.expiryType == ExpiryType.after_access) store.setExpire(key, config.expiry)
-                    return@timedEvent CachedValue(value)
+                    return@timedRead CachedValue(value)
                 }
             }
             null
@@ -201,7 +200,7 @@ internal object SetStorageStrategy {
             save = { observation, blockResult ->
                 if (!storeResultIf(blockResult)) {
                     observation.event(writeSkipped)
-                } else observation.timedEvent(StorageWrite) {
+                } else observation.timedWrite {
                     val keyToWrite = membershipEntry.keyForClassificationResult(blockResult, values, valueName)
                     val candidateKeys = values.map { value -> membershipEntry.classifiedKey(valueName(value)) }
                     currentCoroutineContext().ensureActive()
@@ -267,7 +266,7 @@ internal object SetStorageStrategy {
         val member = membershipEntry.requiredMember
         val config = configs[name]
 
-        val cached = observation.timedEvent(CacheReadAttempt.Hot.readStart) {
+        val cached = observation.timedRead(CacheReadAttempt.Hot) {
             if (store.isSetMember(membershipEntry.membersKey, member)) {
                 if (config?.expiryType == ExpiryType.after_access) store.setExpire(membershipEntry.membersKey, config.expiry)
                 true
@@ -285,7 +284,7 @@ internal object SetStorageStrategy {
         }
         if (!shouldWriteSetMembershipResult(blockResult, cacheFalse, saveResultIf)) {
             observation.event(writeSkipped)
-        } else observation.timedEvent(StorageWrite) {
+        } else observation.timedWrite {
             store.replaceSetMembership(
                 member = member,
                 membersKey = membershipEntry.membersKey,
@@ -319,12 +318,12 @@ internal object SetStorageStrategy {
         val member = membershipEntry.requiredMember
         val config = configs[name]
 
-        val cached = observation.timedEvent(CacheReadAttempt.Hot.readStart) {
+        val cached = observation.timedRead(CacheReadAttempt.Hot) {
             values.forEach { value ->
                 val key = membershipEntry.classifiedKey(valueName(value))
                 if (store.isSetMember(key, member)) {
                     if (config?.expiryType == ExpiryType.after_access) store.setExpire(key, config.expiry)
-                    return@timedEvent value
+                    return@timedRead value
                 }
             }
             null
@@ -338,7 +337,7 @@ internal object SetStorageStrategy {
         }
         if (!saveResultIf(blockResult)) {
             observation.event(writeSkipped)
-        } else observation.timedEvent(StorageWrite) {
+        } else observation.timedWrite {
             val keyToWrite = membershipEntry.keyForClassificationResult(blockResult, values, valueName)
             store.replaceClassifiedMembership(
                 member = member,

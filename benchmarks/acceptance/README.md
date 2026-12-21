@@ -92,7 +92,9 @@ are diagnostic. The existing 15% elapsed-time tolerance applies to stable measur
 Run `python3 -B benchmarks/test_compare_deadlines.py` to check the parser, gate and runner
 options without Java or Docker.
 
-For a baseline with both adapter modules, the default comparison includes telemetry. For a
+For a baseline with both adapter modules, the default comparison includes telemetry.
+The candidate supplies the factory for legacy modules, including revisions such as
+`66411e9` that predate the benchmark sources. For a
 release such as alpha05 that predates the adapters, the default command prints a notice and
 runs the stored workloads. To measure an older application's adapters, point the comparator at
 a trusted local directory of Kotlin sources containing those implementations and a small factory.

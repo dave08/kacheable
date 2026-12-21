@@ -33,8 +33,7 @@ internal class CacheRecorder(
         val finished get() = durationNanos != null
         var failure: Throwable? = null
             private set
-        var skipped = false
-            private set
+        val skipped get() = CacheMaintenanceResult.Skipped in events
         val outcome get() = events.filterIsInstance<CacheOutcome>().lastOrNull().completedWith(failure)
 
         override fun event(event: Event) {
@@ -64,7 +63,7 @@ internal class CacheRecorder(
             onStart(child)
             val started = System.nanoTime()
             try {
-                return block(child).also { if (step is CacheStep.Maintenance) child.skipped = it == false }
+                return block(child)
             } catch (failure: Throwable) {
                 child.failure = failure
                 throw failure

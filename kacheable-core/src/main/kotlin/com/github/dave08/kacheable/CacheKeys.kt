@@ -229,9 +229,9 @@ internal class PlannedEntryRef(
     val plan: PlannedStorage<*>,
     override val cacheArgs: PrimarySecondaryCacheArgs,
 ) : StoredCacheEntryRef<CacheStorage> {
-    override val name = plan.name
-    override val storage = plan.storage
-    override val loadConcurrency = plan.loadConcurrency
+    override val name get() = plan.name
+    override val storage get() = plan.storage
+    override val loadConcurrency get() = plan.loadConcurrency
 }
 
 @PublishedApi

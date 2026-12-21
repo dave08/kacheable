@@ -35,7 +35,7 @@ class MicrometerCacheTelemetry @JvmOverloads constructor(
     }
     private val clock = meterRegistry.config().clock()
     private val operations = ConcurrentHashMap<CacheOperationDescriptor, OperationMeters>()
-    private val maintenance = ConcurrentHashMap<MaintenanceSeries, MaintenanceMeters>()
+    private val maintenance = ConcurrentHashMap<MaintenanceSeries, CountedTimer>()
 
     /** Install this binding when recording metrics alone. */
     val binding: ObservationBinding = ObservationBinding(Scope(null))
@@ -57,51 +57,62 @@ class MicrometerCacheTelemetry @JvmOverloads constructor(
         }
     }
 
-    private fun recordMaintenance(event: CacheEvent.Maintenance) = recordMaintenance(
-        event.cacheName, event.storage, event.operation, event.result, event.durationNanos, event.affectedEntries,
-    )
-
     private fun recordMaintenance(
         cacheName: String,
         storage: CacheStorageKind,
         operation: CacheMaintenanceOperation,
         result: CacheMaintenanceResult,
         durationNanos: Long,
-        affectedEntries: Long? = null,
     ) {
         val key = MaintenanceSeries(cacheName, storage, operation, result)
-        val meters = maintenance.meter(key) {
+        maintenance.meter(key) {
             val tags = Tags.of(
                 "cache", cacheName,
                 "storage", storage.metricValue(),
                 "operation", operation.metricValue(),
                 "result", result.metricValue(),
             )
-            MaintenanceMeters(tags, timed(MAINTENANCE_TOTAL, MAINTENANCE_DURATION, tags))
-        }
-        meters.elapsed.record(durationNanos)
-        affectedEntries?.let { meters.affectedEntries.increment(it.toDouble()) }
+            timed(MAINTENANCE_TOTAL, MAINTENANCE_DURATION, tags)
+        }.record(durationNanos)
     }
 
-    private inner class Scope(
-        private val delegate: Observer?,
-        private val meters: OperationMeters? = null,
-        private val descriptor: SpanDescriptor? = null,
-    ) : Observer {
-        private val activity = when (descriptor) {
-            is CacheStep.Load -> meters?.activeLoad(descriptor.trigger, descriptor.execution)
-            is CacheStep.Wait -> meters?.activeWait(descriptor.reason, descriptor.role)
-            else -> null
-        }
-        private val started = if (descriptor == null || descriptor is CacheStep.Background) 0L else clock.monotonicTime()
-        private val sample = activity?.timer?.start()
-        private var decision: CacheOutcome? = null
-        private var incomplete = false
-        @Volatile private var redisWait: RedisWait? = null
+    private inner class OperationScope(delegate: Observer?, operation: CacheOperationDescriptor) :
+        Scope(delegate, seriesFor(operation), operation) {
+        var decision: CacheOutcome? = null
+    }
+
+    private inner class MaintenanceScope(
+        delegate: Observer?,
+        meters: OperationMeters?,
+        val step: CacheStep.Maintenance,
+    ) : Scope(delegate, meters, step) {
+        var outcome = CacheMaintenanceResult.Success
+    }
+
+    private inner class LiveScope(
+        delegate: Observer?,
+        meters: OperationMeters?,
+        val step: CacheStep.Live,
+        val activity: ActivityMetrics? = when (step) {
+            is CacheStep.Load -> meters?.activeLoad(step.trigger, step.execution)
+            is CacheStep.Wait -> meters?.activeWait(step.reason, step.role)
+        },
+    ) : Scope(delegate, meters, step) {
+        val sample = activity?.timer?.start()
+        var incomplete = false
 
         init {
             activity?.count?.incrementAndGet()
         }
+    }
+
+    private open inner class Scope(
+        private val delegate: Observer?,
+        private val meters: OperationMeters? = null,
+        descriptor: SpanDescriptor? = null,
+    ) : Observer {
+        private val started = if (descriptor == null || descriptor is CacheStep.Background) 0L else clock.monotonicTime()
+        @Volatile private var redisWait: RedisWait? = null
 
         override suspend fun <T> span(descriptor: SpanDescriptor, block: SpanBody<T>): T {
             if (delegate != null) return delegate.span(descriptor) { child ->
@@ -126,8 +137,12 @@ class MicrometerCacheTelemetry @JvmOverloads constructor(
         private inline fun <T> withSpanMetrics(descriptor: SpanDescriptor, child: Observer?, body: (Observer) -> T): T {
             val scope = safely {
                 // Detached steps share only the family's meters. Each scope owns its own timing.
-                val series = if (descriptor is CacheOperationDescriptor) seriesFor(descriptor) else meters
-                Scope(child, series, descriptor)
+                when (descriptor) {
+                    is CacheOperationDescriptor -> OperationScope(child, descriptor)
+                    is CacheStep.Maintenance -> MaintenanceScope(child, meters, descriptor)
+                    is CacheStep.Live -> LiveScope(child, meters, descriptor)
+                    is CacheStep.Background -> Scope(child, meters, descriptor)
+                }
             } ?: return body(child ?: binding.observer)
 
             val result = try {
@@ -136,7 +151,7 @@ class MicrometerCacheTelemetry @JvmOverloads constructor(
                 safely { scope.finish(failure) }
                 throw failure
             }
-            safely { scope.finish(null, skipped = result is Boolean && !result) }
+            safely { scope.finish(null) }
             return result
         }
 
@@ -147,9 +162,9 @@ class MicrometerCacheTelemetry @JvmOverloads constructor(
 
         private fun record(event: Event) {
             when (event) {
-                is CacheOutcome -> if (descriptor is CacheOperationDescriptor) decision = event
-                LoadIncomplete -> if (descriptor is CacheStep.Load) incomplete = true
-                is CacheEvent.Maintenance -> recordMaintenance(event)
+                is CacheOutcome -> if (this is OperationScope) decision = event
+                LoadIncomplete -> if (this is LiveScope && step is CacheStep.Load) incomplete = true
+                is CacheMaintenanceResult -> if (this is MaintenanceScope) outcome = event
                 is CacheEvent.WaitStarted -> if (event.reason == CacheWaitReason.RedisSingleFlight) {
                     startRedisWait(meters?.activeWait(event.reason, event.role) ?: return)
                 }
@@ -184,23 +199,22 @@ class MicrometerCacheTelemetry @JvmOverloads constructor(
             }
         }
 
-        private fun finish(failure: Throwable?, skipped: Boolean = false) {
-            activity?.count?.decrementAndGet()
-            sample?.stop()
+        private fun finish(failure: Throwable?) {
+            if (this is LiveScope) {
+                activity?.count?.decrementAndGet()
+                sample?.stop()
+            }
             if (redisWait != null) endRedisWait(all = true)
             fun elapsed() = (clock.monotonicTime() - started).coerceAtLeast(0L)
-            when (val step = descriptor) {
-                null, is CacheStep.Background -> Unit
-                is CacheOperationDescriptor -> meters?.recordOperation(decision.completedWith(failure) ?: return, elapsed())
-                is CacheStep.Load -> meters?.recordLoad(step.trigger, step.execution, step.result(failure, incomplete), elapsed())
-                is CacheStep.Wait -> meters?.recordWait(step.reason, step.role, elapsed())
-                is CacheStep.Maintenance -> {
+            when (this) {
+                is OperationScope -> meters?.recordOperation(decision.completedWith(failure) ?: return, elapsed())
+                is LiveScope -> when (val live = step) {
+                    is CacheStep.Load -> meters?.recordLoad(live.trigger, live.execution, live.result(failure, incomplete), elapsed())
+                    is CacheStep.Wait -> meters?.recordWait(live.reason, live.role, elapsed())
+                }
+                is MaintenanceScope -> {
                     val duration = elapsed()
-                    val result = when {
-                        failure != null -> CacheMaintenanceResult.Failed
-                        skipped -> CacheMaintenanceResult.Skipped
-                        else -> CacheMaintenanceResult.Success
-                    }
+                    val result = if (failure == null) outcome else CacheMaintenanceResult.Failed
                     recordMaintenance(step.cacheName, step.storage, step.operation, result, duration)
                     step.additionalNames.forEach { name ->
                         recordMaintenance(name, step.storage, step.operation, result, duration)
@@ -314,10 +328,6 @@ class MicrometerCacheTelemetry @JvmOverloads constructor(
         Gauge.builder(countName, count) { it.toDouble() }.tags(tags).register(meterRegistry)
         return ActivityMetrics(timer, count)
     }
-
-    private inner class MaintenanceMeters(tags: Tags, val elapsed: CountedTimer) {
-        val affectedEntries by lazy { counter(MAINTENANCE_AFFECTED_ENTRIES, tags) }
-    }
 }
 
 private inline fun <T> safely(action: () -> T): T? = try {
@@ -387,5 +397,4 @@ internal const val STORAGE_WRITE_DURATION = "kacheable.cache.storage.write"
 internal const val PARTITION_CONFLICTS_TOTAL = "kacheable.cache.partition.conflicts"
 internal const val MAINTENANCE_TOTAL = "kacheable.cache.maintenance"
 internal const val MAINTENANCE_DURATION = "kacheable.cache.maintenance.operation"
-internal const val MAINTENANCE_AFFECTED_ENTRIES = "kacheable.cache.maintenance.affected.entries"
 internal const val RESILIENCE_FAILURES_TOTAL = "kacheable.cache.resilience.failures"

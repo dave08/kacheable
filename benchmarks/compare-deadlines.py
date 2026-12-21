@@ -121,7 +121,6 @@ def measure(checkout, profiles, log, redis, sequence, reference_adapters=None, m
     command = [
         "./gradlew", "--no-build-cache",
         "--console=plain", "--init-script", str(ROOT / "benchmarks/performance.init.gradle"),
-        f"-PperformanceBenchmarkDir={ROOT / 'benchmarks'}",
         f"-PperformanceSourceDir={ROOT / 'benchmarks/acceptance'}", "-PperformanceAcceptanceSession=true",
     ]
     tests = [SUITES[profile] for profile in profiles if profile != "telemetry"]
@@ -254,7 +253,9 @@ def main():
             reference = reference.resolve(strict=True)
             if not reference.is_dir() or "telemetry" not in profiles:
                 parser.error("Use --baseline-telemetry-source DIR with --profile telemetry or all")
-        elif "telemetry" in profiles and not (baseline / "kacheable-micrometer").is_dir():
+        elif "telemetry" in profiles and not all(
+            (baseline / module).is_dir() for module in ("kacheable-micrometer", "kacheable-opentelemetry")
+        ):
             if args.profile == "telemetry":
                 parser.error("This baseline needs --baseline-telemetry-source DIR to supply its adapters")
             print("Baseline predates adapters. Running stored workloads only. "

@@ -8,10 +8,11 @@ fun interface SpanBody<T> {
 }
 
 /**
- * Trusted scopes run the body exactly once, preserve its result, failure, dispatcher and
- * cancellation, and isolate recorder failures. Do not export successful cache values.
+ * Trusted scopes invoke the body once unless cancellation prevents entry. Isolate recorder
+ * failures and never retry the body. Preserve the body's result, failure, dispatcher and
+ * cancellation. Do not export successful cache values.
  * A [CacheStep.Background] body runs in a worker. Use the captured operation as parent,
- * even when it has ended. Leave the worker's job and dispatcher in place.
+ * even when it has ended. Keep the work linked to the worker's cancellation.
  */
 interface Observer {
     suspend fun <T> span(descriptor: SpanDescriptor, block: SpanBody<T>): T
