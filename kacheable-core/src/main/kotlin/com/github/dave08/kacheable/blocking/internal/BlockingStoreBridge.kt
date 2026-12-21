@@ -2,9 +2,9 @@ package com.github.dave08.kacheable.blocking.internal
 
 import com.github.dave08.kacheable.blocking.store.BlockingKacheableStore
 import com.github.dave08.kacheable.blocking.store.BlockingStoreMutationScope
+import com.github.dave08.kacheable.internal.runBlockingObserved
 import com.github.dave08.kacheable.store.KacheableStore
 import com.github.dave08.kacheable.store.StoreMutationScope
-import kotlinx.coroutines.runBlocking
 import kotlin.time.Duration
 
 /** Adapts the synchronous ordinary store to the shared suspending batch engine. */
@@ -55,7 +55,7 @@ internal class BlockingStoreBridge(
     override suspend fun mutate(block: suspend StoreMutationScope.() -> Unit) {
         store.mutate {
             val blockingScope = this
-            runBlocking { SuspendingMutationScope(blockingScope).block() }
+            runBlockingObserved { SuspendingMutationScope(blockingScope).block() }
         }
     }
 }

@@ -1,16 +1,20 @@
 package com.github.dave08.kacheable.internal.storage.string
 
+import com.github.dave08.kacheable.internal.enabled
 import com.github.dave08.kacheable.CacheConfig
 import com.github.dave08.kacheable.CacheMissPolicy
 import com.github.dave08.kacheable.CacheNamingStrategy
+import com.github.dave08.kacheable.CacheOperationDescriptor
 import com.github.dave08.kacheable.CacheRefreshPolicy
 import com.github.dave08.kacheable.CacheReturn
 import com.github.dave08.kacheable.CacheStorage
+import com.github.dave08.kacheable.CacheStorageKind
+import com.github.dave08.kacheable.Observer
 import com.github.dave08.kacheable.StoredCacheAllRef
 import com.github.dave08.kacheable.StoredCacheEntryRef
 import com.github.dave08.kacheable.StoredCachePartRef
 import com.github.dave08.kacheable.internal.CacheLoadCoordinator
-import com.github.dave08.kacheable.internal.CacheTelemetryRuntime
+import com.github.dave08.kacheable.internal.currentObserver
 import com.github.dave08.kacheable.internal.snapshot.CacheSnapshotCoordinator
 import com.github.dave08.kacheable.internal.storage.CacheEntryNamer
 import com.github.dave08.kacheable.internal.storage.TypedStorage
@@ -27,7 +31,6 @@ internal class StringTypedStorage(
     namingStrategy: CacheNamingStrategy,
     private val snapshotCoordinator: CacheSnapshotCoordinator?,
     private val backgroundScope: () -> CoroutineScope,
-    private val telemetryRuntime: CacheTelemetryRuntime,
 ) : TypedStorage<CacheStorage.String> {
     override val storage: CacheStorage.String = CacheStorage.String
     private val entryNamer = CacheEntryNamer(namingStrategy)
@@ -56,28 +59,23 @@ internal class StringTypedStorage(
         missPolicy: CacheMissPolicy<R>,
         refreshPolicy: CacheRefreshPolicy<R>,
         storeResultIf: (R) -> Boolean,
+        observation: Observer,
         block: suspend (previous: R?) -> R,
-    ): R = telemetryRuntime.observe(
-        entryRef.name,
-        com.github.dave08.kacheable.CacheStorageKind.String,
-        entryRef.loadConcurrency,
-    ) { observation ->
-        store.invokeAtAddress(
-            entryName = StringStorageStrategy.storeEntryName(entryNamer.nameEntry(entryRef.name, entryRef.cacheArgs)),
-            cacheName = entryRef.name,
-            configs = configs,
-            loadCoordinator = loadCoordinator,
-            loadConcurrency = entryRef.loadConcurrency,
-            snapshotCoordinator = snapshotCoordinator,
-            backgroundScope = backgroundScope,
-            returnView = returnView,
-            missPolicy = missPolicy,
-            refreshPolicy = refreshPolicy,
-            storeResultIf = storeResultIf,
-            observation = observation,
-            block = block,
-        )
-    }
+    ): R = store.invokeAtAddress(
+        entryName = StringStorageStrategy.storeEntryName(entryNamer.nameEntry(entryRef.name, entryRef.cacheArgs)),
+        cacheName = entryRef.name,
+        configs = configs,
+        loadCoordinator = loadCoordinator,
+        loadConcurrency = entryRef.loadConcurrency,
+        snapshotCoordinator = snapshotCoordinator,
+        backgroundScope = backgroundScope,
+        returnView = returnView,
+        missPolicy = missPolicy,
+        refreshPolicy = refreshPolicy,
+        storeResultIf = storeResultIf,
+        observation = observation,
+        block = block,
+    )
 
     suspend fun <R> invoke(
         name: String,
@@ -85,8 +83,8 @@ internal class StringTypedStorage(
         params: Array<out Any?>,
         saveResultIf: (R) -> Boolean,
         block: suspend () -> R,
-    ): R = telemetryRuntime.observe(name, com.github.dave08.kacheable.CacheStorageKind.String) { observation ->
-        store.invokeAtAddress(
+    ): R {
+        suspend fun execute(observation: Observer): R = store.invokeAtAddress(
             entryName = StringStorageStrategy.storeEntryName(entryNamer.nameEntry(name, params)),
             cacheName = name,
             configs = configs,
@@ -100,15 +98,15 @@ internal class StringTypedStorage(
             storeResultIf = saveResultIf,
             observation = observation,
         ) { block() }
+
+        val observer = currentObserver()
+        if (!observer.enabled) return execute(observer)
+        return observer.span(CacheOperationDescriptor(name, CacheStorageKind.String)) { execute(it) }
     }
 
-    suspend fun <R> invalidate(
-        vararg keys: Pair<String, List<Any>>,
-        block: suspend () -> R,
-    ): R {
+    suspend fun invalidate(keys: Array<out Pair<String, List<Any>>>) {
         keys.forEach { (name, params) ->
             store.delete(StringStorageStrategy.storeEntryName(entryNamer.nameEntry(name, params.toTypedArray())).key)
         }
-        return block()
     }
 }

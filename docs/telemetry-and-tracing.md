@@ -1,36 +1,67 @@
 # Cache telemetry and tracing
 
-Kacheable exposes backend-neutral `CacheTelemetry` callbacks. An application adapter decides
-whether to turn them into metrics, trace events, or spans. The library does not create an
-OpenTelemetry SDK or export traces to Tempo.
+Create the cache with `Kacheable(store)`. Observation is off until a binding is
+installed. A framework's HTTP span alone does not turn it on.
 
 ## Optional adapters
 
-The adapters and `CacheTelemetry.combine` are unreleased. For a source build, depend on
-`project(":kacheable-micrometer")`, `project(":kacheable-opentelemetry")` or both.
-Each module exposes the core API and its instrumentation API. The application supplies
-the registry, tracing SDK, context propagation and exporters. Core requires none of them.
+| Goal | Dependency | Binding |
+| --- | --- | --- |
+| Metrics | `:kacheable-micrometer` | `metrics.binding` |
+| Events on an existing span | `:kacheable-opentelemetry` | `OpenTelemetryCacheTelemetry().binding` |
+| Cache child spans | `:kacheable-opentelemetry` | `OpenTelemetryCacheTelemetry(tracer).binding` |
+| Both | Both adapters | `OpenTelemetryCacheTelemetry(decorate = metrics::wrap).binding` |
+
+Each adapter depends on core and its own SDK APIs. Neither requires the other at
+runtime. Construct the adapters once. The decorator wraps the root observer once
+and wraps each tracing scope as it opens so that both record the same invocation.
+There is no registry of observers. Adding two bindings to a coroutine context
+would replace the first because they have the same key.
+
+## Binding a request
 
 ```kotlin
-import com.github.dave08.kacheable.CacheTelemetry
-import com.github.dave08.kacheable.InMemoryCacheTelemetry
-import com.github.dave08.kacheable.Kacheable
 import com.github.dave08.kacheable.micrometer.MicrometerCacheTelemetry
 import com.github.dave08.kacheable.opentelemetry.OpenTelemetryCacheTelemetry
+import io.opentelemetry.context.Context
+import io.opentelemetry.extension.kotlin.asContextElement
+import kotlinx.coroutines.withContext
 
-val telemetry = CacheTelemetry.combine(
-    if (diagnosticsEnabled) InMemoryCacheTelemetry() else null,
-    MicrometerCacheTelemetry(registry),
-    OpenTelemetryCacheTelemetry(),
-)
-val cache = Kacheable(store, telemetry = telemetry)
+// Application setup
+val metrics = MicrometerCacheTelemetry(registry)
+val telemetry = OpenTelemetryCacheTelemetry(decorate = metrics::wrap)
+
+// In a suspending request handler after HTTP tracing has installed the server span
+withContext(Context.current().asContextElement() + telemetry.binding) {
+    cache(albumKey(id)) { albums.load(id) }
+}
 ```
 
-Composition ignores nulls and `NoopCacheTelemetry`. Zero destinations return the no-op singleton,
-one returns that same destination. With several destinations, each callback runs in order.
-Failures in a destination are isolated, including during startup, maintenance and completion.
-The first available operation ID and correlation ID are selected independently. Callbacks run
-on the caller's thread, so keep them quick. Use one adapter instance per registry.
+If the framework already propagates the correct OpenTelemetry context on each
+resumption, add only `telemetry.binding`. Resolve the parent inside the request.
+The application owns the HTTP span and its lifetime. A non-HTTP job can use the
+same binding. Metrics continue when there is no valid parent or sampling is off.
+
+### Calling instrumented Java libraries
+
+For coroutine calls, `asContextElement()` installs the Java context on resumption
+and restores it after suspension. Passing a tracer makes the cache operation
+current for its full duration, including a warm decode. A nested cache operation
+or instrumented Java call then sees that operation as its parent. In event mode,
+Java calls keep the current application span.
+
+For a synchronous entry point, use the blocking binding on the calling thread.
+
+```kotlin
+telemetry.blocking {
+    blockingCache(albumKey(id)) { albums.loadBlocking(id) }
+}
+```
+
+For metrics alone, use `withBlockingObservation(metrics.binding) { … }`. A
+coroutine binding alone does not install this thread-local binding. Wrap calls
+to the blocking API explicitly when mixing both APIs. The cache bridges its own
+blocking-to-suspending calls using the binding's telemetry context.
 
 ### Micrometer
 
@@ -58,86 +89,70 @@ Operation and load timers default to 1, 3, 5 and 10 second SLO buckets. Pass
 
 ### OpenTelemetry
 
-The adapter emits `cache.operation`, `cache.wait`, `cache.load`, `cache.partition.conflict`
-and `cache.resilience.failure` events only on the originating recording span. It skips
-background loader completion and ignores unrelated or ended spans. No span is created
-for an untraced call. Durations are in `cache.duration_ns`.
+In event mode the adapter borrows the active recording span. It emits
+`cache.operation`, `cache.load`, `cache.wait`, `cache.partition.conflict` and
+`cache.resilience.failure` only while the owning span is current and recording.
+For high hit rates, pass a `ContextKey<CacheHitSummary>` as `hitSummaryKey`
+and install a thread-safe summary in the request's OpenTelemetry context.
+Returning `true` from `recordHit` consumes that hit event. The application
+flushes its summary. Metrics still count every hit.
 
-For high-volume reads, pass a `ContextKey` for an application-owned `CacheHitSummary`
-to the adapter. Propagate that value with the span and flush it at the end of the scope.
-A hit event is omitted only if the same summary is still active and `recordHit` returns
-true. Other outcomes retain individual events.
+With a tracer and a valid parent, operations create `cache.operation` child
+spans. Loads and waits remain events on their owner. The adapter ends only its
+own spans. The built-in backends export bounded cache metadata and outcomes.
+They omit entry keys, arguments, payloads and exception details.
 
-## What the hooks explain
+### Detached work
 
-| Hook | Diagnostic question |
-| --- | --- |
-| `begin` / `complete` | Which cache operation ran, how long did it take, and did it hit, load, fail, or cancel? |
-| `storageRead` | Was time spent on the initial read, a coordination recheck, sibling values, or key metadata? |
-| `loadWaitStarted` / `loadWait` | Was the caller waiting for admission, local/Redis single-flight, or partition coordination? |
-| `loaderStarted` / `loaderCompleted` | How long did application loading take, and did it succeed, fail, or time out? |
-| `storageWrite` | Was a result stored, skipped (including a competing winner), or did publication fail? |
-| `partitionConflict` | Which load attempt lost its generation/revision and will another attempt run? |
-| `resilienceFailure` | Did an execution, coordination or cleanup budget expire, or did lease release fail? |
-| `maintenance` | What happened during invalidation or snapshot work? |
+Core schedules refreshes and background misses on the configured worker scope.
+A `CacheStep.Background` scope starts when the worker enters its body. Queue
+delay and cancellation before entry produce no worker span. The foreground
+fallback still counts as one operation. The background load records separately.
 
-Partition reads distinguish `Conflict` from `Absent` and `Failed`. A conflict callback reports
-the one-based attempt number and `willRetry`; it does not expose key values or payloads.
-The final operation result reports failure when the retry limit is exhausted.
+With child spans, the new `cache.background` span uses the initiating operation's
+`SpanContext`, even if the caller already finished. The tracing adapter installs
+a fresh context without request baggage and reinstalls the combined binding for
+nested cache calls. Event mode omits detached traces. Both modes preserve
+worker cancellation, dispatcher and metrics.
 
-Use `InMemoryCacheTelemetry` for bounded local diagnostics. Its events and counters include
-partition waits, sibling reads, conflicts and `resilienceFailures` counts by stage and result.
+## Reading cache events
 
-## Connecting an application to Tempo
+A typical miss opens a `CacheOperationDescriptor` scope, reports
+`CacheEvent.ReadCompleted`, runs a `CacheStep.Load`, reports
+`CacheEvent.WriteCompleted` and records `CacheOutcome.Loaded`. A physical
+read can still fail to decode. Only a usable returned value is a `CachedValue`.
+An exception or cancellation overrides any previously recorded outcome.
 
-For applications that propagate OpenTelemetry context and export OTLP, choose an approach based on trace volume.
+Storage events carry monotonic elapsed nanoseconds. A skipped write reports
+zero. Micrometer times its own scopes with the registry clock. OpenTelemetry
+uses SDK span timestamps and monotonic durations for events. Redis
+single-flight waits report the sum of polling intervals. The adapter retires the
+active gauge under the starting role and labels elapsed time with the role
+reported on completion.
 
-- Add cache events to the active request span. This keeps high-volume cache hits inexpensive;
-  aggregate hits when recording an event per entry would overwhelm the trace.
-- Create an operation span and attach stage timings as events. The adapter owns sampling,
-  span lifecycle, and parent selection.
+## Implementing the observer SPI
 
-`CacheOperation` supplies the cache family, storage kind, concurrency group, parent cache
-operation ID, and optional correlation ID. A cache operation ID or correlation string is not
-an OpenTelemetry `SpanContext`. The application must propagate its actual tracing context
-across coroutine and thread boundaries.
+Install an `ObservationBinding(observer)` in a coroutine or use
+`withBlockingObservation(binding)` on a thread. Only install trusted observers.
 
-Kacheable preserves its own operation-parent relationship across nested suspending and blocking
-calls. It does not install an adapter-created OpenTelemetry span as the current span while the
-loader runs. Consequently, downstream database/Redis spans do not automatically become children
-of such a cache span. They can remain children of the application's request span. Full cache-span
-parenting would require a separate scoped tracing integration.
+- `span` and `blockingSpan` invoke the body once with the child observer.
+  Preserve the result, failure, cancellation and dispatcher. Never retry a body
+  after a recorder failure.
+- `event` receives typed cache facts synchronously. Keep it fast and isolate
+  failures in the recorder. Avoid retaining successful cache values.
+- A scope that receives `CacheStep.Background` can outlive its initiating
+  operation. Preserve the worker's job and keep only the parent information
+  needed to start its work.
 
-Background work may finish after a request span ends. An adapter should deliberately create or
-link a background span, or skip that event; do not attach it to whichever unrelated span happens
-to be current later.
+## Migrating from 0.3.0-alpha05
 
-## Adapting to this release
+Remove `telemetry` and `correlationProvider` from cache construction and
+install a binding around the relevant requests or jobs. Replace aggregate
+snapshots with Micrometer queries and use the application's tracing context
+for request correlation. Remove uses of `withCacheCorrelation`.
 
-Existing adapters continue receiving the callbacks they implement. To expose the new behavior:
-
-1. Handle `PartitionContext` and `PartitionMetadata` read attempts, `Conflict` and `Failed` read
-   results, and the `PartitionCoordination` wait reason.
-2. Override `partitionConflict(attempt, willRetry)` and forward it through any composite/fan-out
-   adapter. Its default implementation does nothing, so an old composite silently drops it.
-3. Record storage read/write stages if you need to distinguish cache I/O from repository time.
-4. To receive resilience events, return a `CacheResilienceObservation` from `CacheTelemetry.begin`
-   and forward `resilienceFailure(stage, result)` through any composite adapter. The stages are
-   `Execution`, `Coordination` and `Cleanup`. Each can report `Timeout`. Lease-release errors
-   can report `Cleanup` with `Failure`. The caller can still receive a successful load when cleanup fails.
-5. Handle `CacheStorageKind.LoadOnly` when mapping operation storage kinds, including in exhaustive
-   `when` expressions. Load-only calls can emit loader and wait events without emitting storage I/O.
-6. Keep background behavior and nested operation linkage explicit in integration tests.
-
-Use bounded metric dimensions such as cache family, storage, result, stage, and wait reason.
-Do not use cache arguments, payloads, trace IDs, or operation IDs as metric labels. Telemetry
-callbacks must be thread-safe, fast, and non-blocking. Kacheable isolates callback failures from
-cache behavior, but an adapter can still add latency by doing synchronous work.
-
-## Verification boundary
-
-Library tests verify callback delivery, classifications, conflict attempts, partition waits,
-and parent relationships. They do not prove a service exports those events, that its sampling
-keeps the trace, or that Tempo ingests it. Validate those separately in the consuming service:
-exercise a hit, miss, contended partition, and conflict; then inspect the exported trace and
-compare event timing with the library's local counters.
+The production `InMemoryCacheTelemetry` recorder and its report, reset and
+snapshot APIs are gone. Exported traces can be sampled and event limits can
+truncate them. Applications relying on an unsampled local history or a
+correlation-specific management endpoint must migrate those consumers before
+upgrading. Core's test recorder is private to its tests.

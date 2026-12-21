@@ -1,19 +1,52 @@
 package com.github.dave08.kacheable.internal.storage.hash
 
-import com.github.dave08.kacheable.*
+import com.github.dave08.kacheable.internal.enabled
+import com.github.dave08.kacheable.CacheConfig
+import com.github.dave08.kacheable.CacheCoordination
+import com.github.dave08.kacheable.CacheEvent
+import com.github.dave08.kacheable.CacheEntry
+import com.github.dave08.kacheable.CacheEntryPartRef
+import com.github.dave08.kacheable.CacheEntryRef
+import com.github.dave08.kacheable.CacheExecution
+import com.github.dave08.kacheable.CacheLoadContext
+import com.github.dave08.kacheable.CacheLoadTrigger
+import com.github.dave08.kacheable.CacheManyRef
+import com.github.dave08.kacheable.CacheNamingStrategy
+import com.github.dave08.kacheable.CacheOutcome
+import com.github.dave08.kacheable.CachePartitionPolicy
+import com.github.dave08.kacheable.CachePublication
+import com.github.dave08.kacheable.CacheReadAttempt
+import com.github.dave08.kacheable.CacheStorage
+import com.github.dave08.kacheable.EnumerableKeyPart
+import com.github.dave08.kacheable.ExpiryType
+import com.github.dave08.kacheable.LoadIncomplete
+import com.github.dave08.kacheable.KeyPart
+import com.github.dave08.kacheable.Observer
+import com.github.dave08.kacheable.PartitionCacheEntryRef
+import com.github.dave08.kacheable.SinglePartitionAllRef
+import com.github.dave08.kacheable.StoredCacheAllRef
+import com.github.dave08.kacheable.UnresolvedCacheKeyException
+import com.github.dave08.kacheable.coordination
 import com.github.dave08.kacheable.internal.CacheLoadCoordinator
-import com.github.dave08.kacheable.internal.CacheTelemetryRuntime
-import com.github.dave08.kacheable.internal.OperationObservation
-import com.github.dave08.kacheable.internal.storage.CachedValue
+import com.github.dave08.kacheable.internal.StorageWrite
+import com.github.dave08.kacheable.internal.batchReadStart
+import com.github.dave08.kacheable.internal.currentObserver
+import com.github.dave08.kacheable.internal.event
+import com.github.dave08.kacheable.internal.loaderStart
+import com.github.dave08.kacheable.internal.operationStart
 import com.github.dave08.kacheable.internal.storage.CacheEntryNamer
+import com.github.dave08.kacheable.internal.storage.CachedValue
 import com.github.dave08.kacheable.internal.storage.StoreEntryName
+import com.github.dave08.kacheable.internal.timedEvent
+import com.github.dave08.kacheable.internal.writeSkipped
+import com.github.dave08.kacheable.maxLoadAttempts
+import com.github.dave08.kacheable.primaryKey
+import com.github.dave08.kacheable.publication
 import com.github.dave08.kacheable.store.*
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.*
-import java.util.concurrent.atomic.AtomicBoolean
 
 /** Generation and revision checks belong to the hash path, below the typed public API. */
 internal class PartitionCacheRuntime(
@@ -22,7 +55,6 @@ internal class PartitionCacheRuntime(
     private val backend: VersionedHashOperations,
     namingStrategy: CacheNamingStrategy,
     private val coordinator: CacheLoadCoordinator,
-    private val telemetry: CacheTelemetryRuntime,
     private val loaderAdmission: PartitionLoaderAdmission? = null,
 ) {
     private val namer = CacheEntryNamer(namingStrategy)
@@ -52,16 +84,21 @@ internal class PartitionCacheRuntime(
         block: suspend (K, CacheLoadContext<K, V, P>) -> V,
     ): V {
         require(ref.entryRef.storage == CacheStorage.HashMap) { "Partition contexts require indexed/hash value storage." }
-        return telemetry.observe(ref.entryRef.name, CacheStorageKind.HashMap, ref.entryRef.loadConcurrency) { observation ->
+
+        suspend fun execute(call: Observer): V {
             val selected = CacheManyRef(listOf(ref.key), ref.keyPart, ref.sibling)
             val result = ManyLoadOperation(
                 selected, selected.keys, cacheIf,
                 { keys, context -> keys.associateWith { key -> block(key, context) } },
-                observation, scalarResult = true,
+                call, scalarResult = true,
             ).load()
             if (!result.containsKey(ref.key)) throw UnresolvedCacheKeyException(ref.key)
-            result.getValue(ref.key)
+            return result.getValue(ref.key)
         }
+
+        val observer = currentObserver()
+        if (!observer.enabled) return execute(observer)
+        return observer.span(ref.entryRef.operationStart) { execute(it) }
     }
 
     suspend fun <K, V, P : KeyPart<K>> load(
@@ -86,9 +123,13 @@ internal class PartitionCacheRuntime(
         require(first.entryRef.storage == CacheStorage.HashMap) {
             "Partition contexts require indexed/hash value storage."
         }
-        return telemetry.observe(first.entryRef.name, CacheStorageKind.HashMap, first.entryRef.loadConcurrency) { observation ->
-            ManyLoadOperation(ref, keys, cacheIf, block, observation).load()
-        }
+
+        suspend fun execute(call: Observer): Map<K, V> =
+            ManyLoadOperation(ref, keys, cacheIf, block, call).load()
+
+        val observer = currentObserver()
+        if (!observer.enabled) return execute(observer)
+        return observer.span(first.entryRef.operationStart) { execute(it) }
     }
 
     private inner class ManyLoadOperation<K, V, P : KeyPart<K>>(
@@ -96,9 +137,10 @@ internal class PartitionCacheRuntime(
         private val requestedKeys: List<K>,
         private val cacheIf: (V) -> Boolean,
         private val block: suspend (List<K>, CacheLoadContext<K, V, P>) -> Map<K, V>,
-        private val observation: OperationObservation,
+        private val observation: Observer,
         private val scalarResult: Boolean = false,
     ) {
+
         private val refs = requestedKeys.associateWith(ref.entry)
         private val addresses = refs.mapValues { (_, entry) -> address(entry) }
         private val firstRef = refs.getValue(requestedKeys.first())
@@ -140,9 +182,7 @@ internal class PartitionCacheRuntime(
                     val cached = selected.values
                     val missing = selectionKeys.filterNot(cached::containsKey)
                     if (missing.isEmpty()) {
-                        observation.complete(
-                            if (loadedDuringOperation) CacheOperationResult.Loaded else CacheOperationResult.CachedValue,
-                        )
+                        observation.event(if (loadedDuringOperation) CacheOutcome.Loaded else CacheOutcome.CachedValue)
                         return orderedValues(cached)
                     }
                     loadedDuringOperation = true
@@ -161,13 +201,13 @@ internal class PartitionCacheRuntime(
                     val resolved = if (scalarResult) cached + finalStored.values + loaded
                     else cached + loaded + finalStored.values
                     val result = orderedValues(resolved)
-                    observation.complete(
-                        if (result.size == requestedKeys.size) CacheOperationResult.Loaded else CacheOperationResult.Failed,
-                    )
+                    observation.event(if (result.size == requestedKeys.size) CacheOutcome.Loaded else CacheOutcome.Failed)
                     return result
                 } catch (_: PartitionRetry) {
                     currentCoroutineContext().ensureActive()
-                    observation.partitionConflict(attempt + 1, attempt + 1 < config.maxLoadAttempts)
+                    observation.event {
+                        CacheEvent.PartitionConflict(attempt + 1, attempt + 1 < config.maxLoadAttempts)
+                    }
                 }
             }
             error("Partition '$cacheName' changed during all ${config.maxLoadAttempts} selected load attempts.")
@@ -227,7 +267,9 @@ internal class PartitionCacheRuntime(
                     return loadAndPublish(keys, snapshot, execution)
                 } catch (_: PartitionConflict) {
                     currentCoroutineContext().ensureActive()
-                    observation.partitionConflict(attempt + 1, attempt + 1 < config.maxLoadAttempts)
+                    observation.event {
+                        CacheEvent.PartitionConflict(attempt + 1, attempt + 1 < config.maxLoadAttempts)
+                    }
                 }
             }
             error("Partition '$cacheName' changed during all ${config.maxLoadAttempts} load attempts.")
@@ -244,14 +286,17 @@ internal class PartitionCacheRuntime(
             if (missing.isEmpty()) return existing
 
             val context = context(version)
-            val resolved = try {
-                runBatchLoader(missing, context, execution).also { returned ->
-                    require(returned.keys.all { it in missing }) {
-                        "Selected-entry loader returned a key that was not requested."
-                    }
+            val resolved = observation.span(loaderStart(CacheLoadTrigger.Miss, execution)) { step ->
+                val returned = try {
+                    block(missing, context)
+                } finally {
+                    context.close()
                 }
-            } finally {
-                context.close()
+                require(returned.keys.all { it in missing }) {
+                    "Selected-entry loader returned a key that was not requested."
+                }
+                if (!missing.all(returned::containsKey)) step.event(LoadIncomplete)
+                returned
             }
             currentCoroutineContext().ensureActive()
             if (resolved.isEmpty()) {
@@ -291,34 +336,6 @@ internal class PartitionCacheRuntime(
             return result
         }
 
-        private suspend fun runBatchLoader(
-            keys: List<K>,
-            context: AttemptContext<K, V, P>,
-            execution: CacheExecution,
-        ): Map<K, V> {
-            val started = observation.startTimer()
-            observation.loaderStarted(CacheLoadTrigger.Miss, execution)
-            try {
-                val result = block(keys, context)
-                context.close()
-                observation.loaderCompleted(
-                    CacheLoadTrigger.Miss,
-                    execution,
-                    if (keys.all(result::containsKey)) CacheLoadResult.Success else CacheLoadResult.Failure,
-                    started,
-                )
-                return result
-            } catch (failure: Throwable) {
-                val result = when (failure) {
-                    is TimeoutCancellationException -> CacheLoadResult.Timeout
-                    is CancellationException -> CacheLoadResult.Cancelled
-                    else -> CacheLoadResult.Failure
-                }
-                observation.loaderCompleted(CacheLoadTrigger.Miss, execution, result, started)
-                throw failure
-            }
-        }
-
         private suspend fun publishResolved(
             resolved: Map<K, V>,
             version: HashVersion,
@@ -337,12 +354,12 @@ internal class PartitionCacheRuntime(
             currentCoroutineContext().ensureActive()
             if (candidates.isEmpty()) {
                 if (backend.readHash(hash, publishVersion, emptyList()) == null) throw PartitionConflict()
-                observation.storageWrite(CacheWriteResult.Skipped, observation.startTimer())
+                observation.event(writeSkipped)
                 return resolved.mapValuesTo(linkedMapOf()) { (_, value) -> CachedValue(value, publishVersion.generation) }
             }
-            val started = observation.startTimer()
-            val result = try {
-                if (candidates.size == 1) {
+            val result = observation.timedEvent(StorageWrite, stored = { it is HashPublishManyResult.Success && it.publishedFields.isNotEmpty() }) {
+                currentCoroutineContext().ensureActive()
+                val publication = if (candidates.size == 1) {
                     val (field, candidate) = candidates.entries.single()
                     when (val published = backend.publishHash(
                         hash, publishVersion, field, candidate.value, expiry,
@@ -362,19 +379,9 @@ internal class PartitionCacheRuntime(
                         config.publication == CachePublication.IfAbsent,
                     )
                 }
-            } catch (failure: Throwable) {
-                observation.storageWrite(CacheWriteResult.Failed, started)
-                throw failure
+                publication
             }
-            if (result === HashPublishManyResult.Conflict) {
-                observation.storageWrite(CacheWriteResult.Skipped, started)
-                throw PartitionConflict()
-            }
-            result as HashPublishManyResult.Success
-            observation.storageWrite(
-                if (result.publishedFields.isEmpty()) CacheWriteResult.Skipped else CacheWriteResult.Stored,
-                started,
-            )
+            if (result !is HashPublishManyResult.Success) throw PartitionConflict()
             return resolved.mapValuesTo(linkedMapOf()) { (key, value) ->
                 val stored = result.values[field(key)]
                 if (stored == null) CachedValue(value, result.version.generation)
@@ -395,7 +402,7 @@ internal class PartitionCacheRuntime(
         private suspend fun verifyVersion(version: HashVersion, readSiblings: Boolean) {
             val current = publicationVersion(version, readSiblings)
             if (backend.readHash(hash, current, emptyList()) == null) throw PartitionConflict()
-            observation.storageWrite(CacheWriteResult.Skipped, observation.startTimer())
+            observation.event(writeSkipped)
         }
 
         private suspend fun readSnapshot(
@@ -404,7 +411,7 @@ internal class PartitionCacheRuntime(
         ): SelectionSnapshot<K, V> {
             val fields = keys.associateBy { field(it) }
             var snapshot: HashReadSnapshot? = null
-            val raw = readObserved(observation, attempt) {
+            val raw = observation.timedEvent(attempt.batchReadStart) {
                 backend.readHashSnapshot(hash, expiry, fields.keys.toList()).also { snapshot = it }?.values
             } ?: throw PartitionConflict()
             val version = checkNotNull(snapshot).version
@@ -454,7 +461,7 @@ private class AttemptContext<K, V, P : KeyPart<K>>(
     private val entryRefFor: (K) -> CacheEntryRef<V>,
     private val returnCodec: CacheCodec<V>,
     private val address: (CacheEntryRef<*>) -> StoreEntryName.Layered,
-    private val observation: OperationObservation,
+    private val observation: Observer,
 ) : CacheLoadContext<K, V, P>() {
     private val active = AtomicBoolean(true)
     var used = false
@@ -465,7 +472,7 @@ private class AttemptContext<K, V, P : KeyPart<K>>(
         check(active.get()) { "Partition context is no longer active; contexts belong to one loader attempt." }
         currentCoroutineContext().ensureActive()
         used = true
-        val values = readObserved(observation, attempt) { backend.readHash(hash, version, fields) }
+        val values = observation.timedEvent(attempt.batchReadStart) { backend.readHash(hash, version, fields) }
             ?: throw PartitionConflict()
         check(active.get()) { "Partition context is no longer active." }
         return values
@@ -498,7 +505,7 @@ private class AttemptContext<K, V, P : KeyPart<K>>(
         check(active.get()) { "Partition context is no longer active." }
         currentCoroutineContext().ensureActive()
         used = true
-        val metadata = readObserved(observation, CacheReadAttempt.PartitionMetadata) {
+        val metadata = observation.timedEvent(CacheReadAttempt.PartitionMetadata.batchReadStart) {
             backend.readHashMetadata(hash, version)
         } ?: throw PartitionConflict()
         check(active.get()) { "Partition context is no longer active." }
@@ -514,25 +521,3 @@ private fun <V> encodeValue(codec: CacheCodec<V>, value: V, encodedKey: String?)
     if (encodedKey != null) put("key", encodedKey)
     put("value", codec.encode(value))
 }.toString()
-
-/** Records physical read outcomes before value decoding, including rejected versions. */
-private suspend fun <V> readObserved(
-    observation: OperationObservation,
-    attempt: CacheReadAttempt,
-    read: suspend () -> Map<String, V>?,
-): Map<String, V>? {
-    val started = observation.startTimer()
-    val values = try {
-        read()
-    } catch (failure: Throwable) {
-        observation.storageRead(attempt, CacheReadResult.Failed, started)
-        throw failure
-    }
-    val result = when {
-        values == null -> CacheReadResult.Conflict
-        values.isEmpty() -> CacheReadResult.Absent
-        else -> CacheReadResult.Present
-    }
-    observation.storageRead(attempt, result, started)
-    return values
-}

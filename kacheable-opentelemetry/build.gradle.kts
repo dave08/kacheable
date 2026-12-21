@@ -13,12 +13,13 @@ kotlin {
 dependencies {
     api(projects.kacheableCore)
     api(libs.opentelemetry.api)
+    api(libs.opentelemetry.kotlin)
 
+    testImplementation(projects.kacheableMicrometer)
     testImplementation(libs.testballoon.framework.core)
     testImplementation(libs.kotlin.test)
     testImplementation(libs.opentelemetry.sdk)
     testImplementation(libs.opentelemetry.testing)
-    testImplementation(libs.opentelemetry.kotlin)
 }
 
 tasks.withType<Test>().configureEach {

@@ -28,7 +28,7 @@ interface Kacheable {
     )
 
     /**
-     * Runs [block] and invalidates the raw cache entries after the block succeeds.
+     * Invalidates the raw cache entries, then runs [block] if deletion succeeded.
      */
     suspend fun <R> invalidate(vararg keys: Pair<String, List<Any>>, block: suspend () -> R): R
 

@@ -1,8 +1,9 @@
 package com.github.dave08
 
+import com.github.dave08.kacheable.Observer
 import com.github.dave08.kacheable.CacheExecution
 import com.github.dave08.kacheable.LoadConcurrencyConfig
-import com.github.dave08.kacheable.internal.OperationObservation
+import com.github.dave08.kacheable.NoObservation
 import de.infix.testBalloon.framework.core.testSuite
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -66,9 +67,9 @@ private class QueueBoundaryLimiter {
 
     suspend fun acquire(): Any = suspendCoroutineUninterceptedOrReturn { continuation ->
         type.getDeclaredMethod(
-            "acquire", CacheExecution::class.java, OperationObservation::class.java, Continuation::class.java,
+            "acquire", CacheExecution::class.java, Observer::class.java, Continuation::class.java,
         ).apply { isAccessible = true }
-            .invoke(limiter, CacheExecution.Foreground, OperationObservation.noop(), continuation)
+            .invoke(limiter, CacheExecution.Foreground, NoObservation, continuation)
     }
 
     suspend fun release(): Unit = suspendCoroutineUninterceptedOrReturn { continuation ->

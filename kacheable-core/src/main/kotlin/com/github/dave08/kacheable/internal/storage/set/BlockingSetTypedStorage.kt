@@ -6,20 +6,19 @@ import com.github.dave08.kacheable.CacheReturn
 import com.github.dave08.kacheable.CacheStorage
 import com.github.dave08.kacheable.EnumMemberCacheReturn
 import com.github.dave08.kacheable.IsMemberCacheReturn
+import com.github.dave08.kacheable.Observer
 import com.github.dave08.kacheable.StoredCacheAllRef
 import com.github.dave08.kacheable.StoredCacheEntryRef
 import com.github.dave08.kacheable.StoredCachePartRef
 import com.github.dave08.kacheable.blocking.store.BlockingKacheableStore
-import com.github.dave08.kacheable.internal.storage.BlockingTypedStorage
-import com.github.dave08.kacheable.internal.CacheTelemetryRuntime
 import com.github.dave08.kacheable.internal.BlockingLoadConcurrencyCoordinator
+import com.github.dave08.kacheable.internal.storage.BlockingTypedStorage
 
 internal class BlockingSetTypedStorage(
     private val store: BlockingKacheableStore,
     private val configs: Map<String, CacheConfig>,
     private val namingStrategy: CacheNamingStrategy,
     private val loadCoordinator: BlockingLoadConcurrencyCoordinator,
-    private val telemetryRuntime: CacheTelemetryRuntime,
 ) : BlockingTypedStorage<CacheStorage.Set> {
     override val storage: CacheStorage.Set = CacheStorage.Set
     private val entryNamer = com.github.dave08.kacheable.internal.storage.CacheEntryNamer(namingStrategy)
@@ -55,12 +54,9 @@ internal class BlockingSetTypedStorage(
         entryRef: StoredCacheEntryRef<CacheStorage.Set>,
         returnView: CacheReturn<R, *>,
         saveResultIf: (R) -> Boolean,
+        observation: Observer,
         block: () -> R,
-    ): R = telemetryRuntime.observeBlocking(
-        entryRef.name,
-        com.github.dave08.kacheable.CacheStorageKind.Set,
-        entryRef.loadConcurrency,
-    ) { observation -> when (returnView) {
+    ): R = when (returnView) {
         is IsMemberCacheReturn -> SetStorageStrategy.invokeMembership(
             store = store,
             configs = configs,
@@ -94,5 +90,5 @@ internal class BlockingSetTypedStorage(
         }
 
         else -> error("Set storage does not support return view ${returnView::class.simpleName}.")
-    } }
+    }
 }

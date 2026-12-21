@@ -1,10 +1,10 @@
 package com.github.dave08
 
+import com.github.dave08.kacheable.CacheEvent
+import com.github.dave08.kacheable.CacheOutcome
 import com.github.dave08.kacheable.CacheResilienceConfig
-import com.github.dave08.kacheable.CacheResilienceMetric
 import com.github.dave08.kacheable.CacheResilienceResult
 import com.github.dave08.kacheable.CacheResilienceStage
-import com.github.dave08.kacheable.InMemoryCacheTelemetry
 import com.github.dave08.kacheable.Kacheable
 import com.github.dave08.kacheable.SingleFlightMode
 import com.github.dave08.kacheable.cache
@@ -81,13 +81,16 @@ val RedisCleanupDeadlineSpec by testSuite(testConfig = TestConfig.testScope(isEn
     }
 
     test("a cleanup failure preserves a successful value") {
-        val telemetry = InMemoryCacheTelemetry(recentEventCapacity = 30)
+        val telemetry = CacheRecorder()
         val store = CleanupLeaseStore(onRelease = { throw IllegalArgumentException("cleanup failed") })
-        val cache = Kacheable(store, defaultResilience = cleanupResilience(), telemetry = telemetry)
-        assertEquals("loaded", cache.cache("cleanup-failure", 1) { "loaded" })
-        assertEquals(1L, telemetry.snapshot()["cleanup-failure"].single().resilienceFailures[
-            CacheResilienceMetric(CacheResilienceStage.Cleanup, CacheResilienceResult.Failure)
-        ])
+        val cache = Kacheable(store, defaultResilience = cleanupResilience())
+        withTestSpan(telemetry) { assertEquals("loaded", cache.cache("cleanup-failure", 1) { "loaded" }) }
+        val operation = telemetry.operations.single { it.cacheName == "cleanup-failure" }
+        assertEquals(
+            CacheEvent.ResilienceFailure(CacheResilienceStage.Cleanup, CacheResilienceResult.Failure),
+            operation.events.filterIsInstance<CacheEvent.ResilienceFailure>().single(),
+        )
+        assertEquals(CacheOutcome.Loaded, operation.outcome)
     }
 
     test("a cleanup failure preserves the original loader failure") {
@@ -102,20 +105,24 @@ val RedisCleanupDeadlineSpec by testSuite(testConfig = TestConfig.testScope(isEn
     test("all selected-entry leases share one cleanup budget") {
         withTimeout(5.seconds) {
             val store = CleanupLeaseStore(onRelease = { delay(120.milliseconds) })
-            val telemetry = InMemoryCacheTelemetry(recentEventCapacity = 30)
+            val telemetry = CacheRecorder()
             val cache = Kacheable(
-                store, defaultResilience = cleanupResilience(cleanup = 200.milliseconds), telemetry = telemetry,
+                store, defaultResilience = cleanupResilience(cleanup = 200.milliseconds),
             )
             val id = keyPart<Int>("id")
             val values = cacheKey("cleanup-batch", returns<String>(), exact(id))
-            assertEquals(mapOf(1 to "v1", 2 to "v2", 3 to "v3"), cache.cache(values.many(1, 2, 3)) { keys, _ ->
-                keys.associateWith { "v$it" }
-            })
+            withTestSpan(telemetry) {
+                assertEquals(mapOf(1 to "v1", 2 to "v2", 3 to "v3"), cache.cache(values.many(1, 2, 3)) { keys, _ ->
+                    keys.associateWith { "v$it" }
+                })
+            }
             assertEquals(3, store.acquiredLeases)
             assertEquals(2, store.releaseCalls, "A fresh cleanup timeout per lease would attempt all three releases")
-            assertEquals(1L, telemetry.snapshot()["cleanup-batch"].single().resilienceFailures[
-                CacheResilienceMetric(CacheResilienceStage.Cleanup, CacheResilienceResult.Timeout)
-            ])
+            val operation = telemetry.operations.single { it.cacheName == "cleanup-batch" }
+            assertEquals(
+                CacheEvent.ResilienceFailure(CacheResilienceStage.Cleanup, CacheResilienceResult.Timeout),
+                operation.events.filterIsInstance<CacheEvent.ResilienceFailure>().single(),
+            )
         }
     }
 

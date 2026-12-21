@@ -3,11 +3,11 @@ package com.github.dave08
 import com.github.dave08.kacheable.CacheResilienceConfig
 import com.github.dave08.kacheable.Kacheable
 import com.github.dave08.kacheable.LoadConcurrencySettings
+import com.github.dave08.kacheable.NoObservation
 import com.github.dave08.kacheable.SingleFlightMode
 import com.github.dave08.kacheable.cache
 import com.github.dave08.kacheable.internal.CacheLoadCoordinator
 import com.github.dave08.kacheable.internal.LoadAttempt
-import com.github.dave08.kacheable.internal.OperationObservation
 import com.github.dave08.kacheable.store.AdmissionAwareDistributedSingleFlightStore
 import com.github.dave08.kacheable.store.DistributedLoadLease
 import com.github.dave08.kacheable.store.InMemoryKacheableStore
@@ -16,10 +16,6 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.aroundEachTest
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
-import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
@@ -28,6 +24,10 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.nanoseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeout
 
 val LeaseDeadlineReviewSpec by testSuite(
     testConfig = TestConfig.testScope(isEnabled = false)
@@ -43,7 +43,7 @@ val LeaseDeadlineReviewSpec by testSuite(
             LoadConcurrencySettings(),
         ).resilienceFor(null)
 
-        val lease = LoadAttempt(policy, OperationObservation.noop()).lockLease
+        val lease = LoadAttempt(policy, NoObservation).lockLease
 
         assertEquals(1L, lease.inWholeMilliseconds, "Redis PX requires at least one millisecond")
     }
@@ -59,7 +59,7 @@ val LeaseDeadlineReviewSpec by testSuite(
         )
 
         assertFailsWith<TimeoutCancellationException> {
-            cache.cache("legacy-short-lease", 1) { error("Redis acquisition never returned") }
+            cache.cache<String>("legacy-short-lease", 1) { error("Redis acquisition never returned") }
         }
         assertEquals(100.milliseconds, store.requestedLease)
     }
@@ -91,7 +91,7 @@ val LeaseDeadlineReviewSpec by testSuite(
                 LoadConcurrencySettings(),
             ).resilienceFor(null)
 
-            assertEquals(6.seconds, LoadAttempt(policy, OperationObservation.noop()).lockLease)
+            assertEquals(6.seconds, LoadAttempt(policy, NoObservation).lockLease)
         }
     }
 

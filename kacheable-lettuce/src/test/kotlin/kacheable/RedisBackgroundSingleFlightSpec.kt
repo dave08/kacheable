@@ -1,16 +1,18 @@
 package kacheable
 
 import com.github.dave08.kacheable.CacheConfig
+import com.github.dave08.kacheable.CacheEvent
 import com.github.dave08.kacheable.CacheMissPolicy
-import com.github.dave08.kacheable.CacheObservation
-import com.github.dave08.kacheable.CacheOperation
 import com.github.dave08.kacheable.CacheResilienceConfig
-import com.github.dave08.kacheable.CacheTelemetry
-import com.github.dave08.kacheable.CacheLoadRole
+import com.github.dave08.kacheable.CacheStep
 import com.github.dave08.kacheable.CacheWaitReason
+import com.github.dave08.kacheable.Event
+import com.github.dave08.kacheable.ObservationBinding
+import com.github.dave08.kacheable.Observer
+import com.github.dave08.kacheable.SpanBody
+import com.github.dave08.kacheable.SpanDescriptor
 import com.github.dave08.kacheable.Kacheable
 import com.github.dave08.kacheable.LoadConcurrencyConfig
-import com.github.dave08.kacheable.NoopCacheTelemetry
 import com.github.dave08.kacheable.SingleFlightMode
 import com.github.dave08.kacheable.cache
 import com.github.dave08.kacheable.cacheKey
@@ -33,6 +35,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertEquals
 import kotlin.time.Duration.Companion.milliseconds
@@ -138,7 +141,6 @@ val RedisBackgroundSingleFlightSpec by testSuite(
                 val firstInstance = admissionCache(
                     connection,
                     backgroundScope = this,
-                    telemetry = AdmissionWaitSignalTelemetry(backgroundQueued),
                 )
                 val secondInstance = admissionCache(secondConnection, backgroundScope = this)
 
@@ -150,16 +152,18 @@ val RedisBackgroundSingleFlightSpec by testSuite(
                     }
                 }
                 blockerStarted.await()
-                assertEquals(
-                    FALLBACK_VALUE,
-                    firstInstance.cache(
-                        admissionTarget("same-entry"),
-                        missPolicy = CacheMissPolicy.loadInBackground { FALLBACK_VALUE },
-                    ) {
-                        loaderCalls.incrementAndGet()
-                        "background"
-                    },
-                )
+                withContext(signalWait(CacheWaitReason.ConcurrencyLimit, backgroundQueued)) {
+                    assertEquals(
+                        FALLBACK_VALUE,
+                        firstInstance.cache(
+                            admissionTarget("same-entry"),
+                            missPolicy = CacheMissPolicy.loadInBackground { FALLBACK_VALUE },
+                        ) {
+                            loaderCalls.incrementAndGet()
+                            "background"
+                        },
+                    )
+                }
                 backgroundQueued.await()
 
                 val foreground = async(start = CoroutineStart.UNDISPATCHED) {
@@ -191,7 +195,6 @@ val RedisBackgroundSingleFlightSpec by testSuite(
                 val secondInstance = admissionCache(
                     secondConnection,
                     backgroundScope = this,
-                    telemetry = RedisJoinWaitSignalTelemetry(joinerWaiting),
                 )
 
                 val leader = async(start = CoroutineStart.UNDISPATCHED) {
@@ -202,7 +205,7 @@ val RedisBackgroundSingleFlightSpec by testSuite(
                     }
                 }
                 leaderStarted.await()
-                val joiner = async(start = CoroutineStart.UNDISPATCHED) {
+                val joiner = async(signalWait(CacheWaitReason.RedisSingleFlight, joinerWaiting), start = CoroutineStart.UNDISPATCHED) {
                     secondInstance.cache(admissionTarget("joined-entry")) {
                         error("joiner must not execute the loader")
                     }
@@ -243,7 +246,6 @@ private fun backgroundCache(connection: StatefulRedisConnection<String, String>)
 private fun admissionCache(
     connection: StatefulRedisConnection<String, String>,
     backgroundScope: CoroutineScope,
-    telemetry: CacheTelemetry = NoopCacheTelemetry,
 ): Kacheable =
     Kacheable(
         store = RedisKacheableStore(connection),
@@ -257,40 +259,21 @@ private fun admissionCache(
             ),
         ),
         backgroundScope = backgroundScope,
-        telemetry = telemetry,
     )
 
-private class AdmissionWaitSignalTelemetry(
-    private val queued: CompletableDeferred<Unit>,
-) : CacheTelemetry {
-    override fun begin(operation: CacheOperation): CacheObservation =
-        object : CacheObservation {
-            override fun loadWaitStarted(reason: CacheWaitReason, role: CacheLoadRole) {
-                if (
-                    operation.cacheName == "redis-admission-target" &&
-                    reason == CacheWaitReason.ConcurrencyLimit
-                ) {
-                    queued.complete(Unit)
-                }
-            }
+private fun signalWait(reason: CacheWaitReason, waiting: CompletableDeferred<Unit>) =
+    ObservationBinding(object : Observer {
+        override suspend fun <T> span(descriptor: SpanDescriptor, block: SpanBody<T>): T {
+            if ((descriptor as? CacheStep.Wait)?.reason == reason) waiting.complete(Unit)
+            return block(this)
         }
-}
 
-private class RedisJoinWaitSignalTelemetry(
-    private val waiting: CompletableDeferred<Unit>,
-) : CacheTelemetry {
-    override fun begin(operation: CacheOperation): CacheObservation =
-        object : CacheObservation {
-            override fun loadWaitStarted(reason: CacheWaitReason, role: CacheLoadRole) {
-                if (
-                    operation.cacheName == "redis-admission-target" &&
-                    reason == CacheWaitReason.RedisSingleFlight
-                ) {
-                    waiting.complete(Unit)
-                }
-            }
+        override fun <T> blockingSpan(descriptor: SpanDescriptor, block: (Observer) -> T) = block(this)
+
+        override fun event(event: Event) {
+            if ((event as? CacheEvent.WaitStarted)?.reason == reason) waiting.complete(Unit)
         }
-}
+    })
 
 private suspend fun Kacheable.awaitCachedValue(entry: String = "same-entry") {
     val cached = withTimeout(5.seconds) {

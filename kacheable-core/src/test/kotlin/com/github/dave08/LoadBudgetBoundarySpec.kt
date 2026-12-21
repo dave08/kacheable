@@ -1,12 +1,9 @@
 package com.github.dave08
 
-import com.github.dave08.kacheable.CacheLoadRole
-import com.github.dave08.kacheable.CacheObservation
-import com.github.dave08.kacheable.CacheOperation
+import com.github.dave08.kacheable.CacheEvent
+import com.github.dave08.kacheable.CacheStep
 import com.github.dave08.kacheable.CacheResilienceConfig
-import com.github.dave08.kacheable.CacheTelemetry
 import com.github.dave08.kacheable.CacheWaitReason
-import com.github.dave08.kacheable.InMemoryCacheTelemetry
 import com.github.dave08.kacheable.Kacheable
 import com.github.dave08.kacheable.LoadConcurrencyConfig
 import com.github.dave08.kacheable.SingleFlightMode
@@ -27,7 +24,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.job
@@ -45,7 +41,8 @@ val LoadBudgetBoundarySpec by testSuite(testConfig = TestConfig.testScope(isEnab
         for (batch in listOf(false, true)) {
             test("$mode ${if (batch) "selected" else "scalar"} admission returned at cancellation releases its timed acquisition grant") {
                 withTimeout(5.seconds) {
-                    coroutineScope {
+                    val telemetry = AdmissionBoundaryTelemetry("budget-handoff-waiter")
+                    withTestSpan(telemetry.recorder) {
                         val group = loadConcurrencyGroup("budget-handoff", LoadConcurrencyConfig(maxConcurrentLoads = 1))
                         val id = keyPart<Int>("id")
                         val ownerKey = cacheKey("budget-handoff-owner", returns<String>(), exact(id), loadConcurrency = group)
@@ -53,9 +50,8 @@ val LoadBudgetBoundarySpec by testSuite(testConfig = TestConfig.testScope(isEnab
                         val recoveryKey = cacheKey("budget-handoff-recovery", returns<String>(), exact(id), loadConcurrency = group)
                         val entered = CompletableDeferred<Unit>()
                         val releaseOwner = CompletableDeferred<Unit>()
-                        val telemetry = AdmissionBoundaryTelemetry("budget-handoff-waiter")
                         val cache = Kacheable(
-                            InMemoryKacheableStore(), telemetry = telemetry,
+                            InMemoryKacheableStore(),
                             defaultResilience = CacheResilienceConfig(singleFlight = mode, coordinationTimeout = 2.seconds),
                         )
                         var waitingLoaderCalls = 0
@@ -85,7 +81,7 @@ val LoadBudgetBoundarySpec by testSuite(testConfig = TestConfig.testScope(isEnab
                             // This uses the only permit: a lost timed-acquisition handoff would block it.
                             assertEquals("recovered", cache.cache(recoveryKey(1)) { "recovered" })
                             assertEquals(1, telemetry.admissionCompletions)
-                            telemetry.assertBalancedGauges()
+                            telemetry.assertClosedSpans()
                         } finally {
                             releaseOwner.complete(Unit)
                         }
@@ -97,14 +93,14 @@ val LoadBudgetBoundarySpec by testSuite(testConfig = TestConfig.testScope(isEnab
 
     test("compatibility Redis ownership waiting and local admission share one coordination allowance") {
         withTimeout(5.seconds) {
-            coroutineScope {
+            val telemetry = AdmissionBoundaryTelemetry("compatibility-target")
+            withTestSpan(telemetry.recorder) {
                 val group = loadConcurrencyGroup("compatibility-budget", LoadConcurrencyConfig(maxConcurrentLoads = 1))
                 val id = keyPart<Int>("id")
                 val ownerKey = cacheKey("compatibility-owner", returns<String>(), exact(id), loadConcurrency = group)
                 val targetKey = cacheKey("compatibility-target", returns<String>(), exact(id), loadConcurrency = group)
-                val telemetry = AdmissionBoundaryTelemetry("compatibility-target")
                 val cache = Kacheable(
-                    CompatibilityBudgetStore(), telemetry = telemetry,
+                    CompatibilityBudgetStore(),
                     defaultResilience = CacheResilienceConfig(
                         singleFlight = SingleFlightMode.Redis,
                         coordinationTimeout = 1.seconds,
@@ -133,7 +129,7 @@ val LoadBudgetBoundarySpec by testSuite(testConfig = TestConfig.testScope(isEnab
                     release.join()
                     assertEquals("owner", owner.await())
                     assertEquals(0, targetLoaderCalls)
-                    telemetry.assertBalancedGauges()
+                    telemetry.assertClosedSpans()
                 } finally {
                     releaseOwner.complete(Unit)
                 }
@@ -142,38 +138,31 @@ val LoadBudgetBoundarySpec by testSuite(testConfig = TestConfig.testScope(isEnab
     }
 }
 
-private class AdmissionBoundaryTelemetry(private val waitingCache: String) : CacheTelemetry {
-    private val recorder = InMemoryCacheTelemetry()
+private class AdmissionBoundaryTelemetry(private val waitingCache: String) {
     val queued = CompletableDeferred<Unit>()
     var onAdmissionCompleted: (() -> Unit)? = null
     var admissionCompletions = 0
         private set
 
-    override fun begin(operation: CacheOperation): CacheObservation {
-        val observation = recorder.begin(operation)
-        if (operation.cacheName != waitingCache) return observation
-        return object : CacheObservation by observation {
-            override fun loadWaitStarted(reason: CacheWaitReason, role: CacheLoadRole) {
-                observation.loadWaitStarted(reason, role)
-                if (reason == CacheWaitReason.ConcurrencyLimit) queued.complete(Unit)
-            }
+    private fun CacheRecorder.Scope.isTargetWait() =
+        (descriptor as? CacheStep.Wait)?.reason == CacheWaitReason.ConcurrencyLimit && cacheName == waitingCache
 
-            override fun loadWait(reason: CacheWaitReason, role: CacheLoadRole, durationNanos: Long) {
-                observation.loadWait(reason, role, durationNanos)
-                if (reason == CacheWaitReason.ConcurrencyLimit) {
-                    admissionCompletions++
-                    onAdmissionCompleted?.invoke()
-                }
+    val recorder = CacheRecorder(
+        onStart = { if (it.isTargetWait()) queued.complete(Unit) },
+        onEnd = {
+            if (it.isTargetWait()) {
+                admissionCompletions++
+                onAdmissionCompleted?.invoke()
             }
-        }
-    }
+        },
+    )
 
-    fun assertBalancedGauges() {
-        recorder.snapshot().series.forEach { (series, snapshot) ->
-            assertEquals(0, snapshot.waiters.current, "Waiter gauge for ${series.cacheName}")
-            assertEquals(0, snapshot.foregroundLoaders.current, "Foreground gauge for ${series.cacheName}")
-            assertEquals(0, snapshot.backgroundLoaders.current, "Background gauge for ${series.cacheName}")
-        }
+    fun assertClosedSpans() {
+        assertEquals(0, recorder.spans.count { !it.finished })
+        assertEquals(
+            recorder.events.count { it is CacheEvent.WaitStarted },
+            recorder.events.count { it is CacheEvent.WaitCompleted },
+        )
     }
 }
 

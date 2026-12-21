@@ -4,7 +4,6 @@ import com.github.dave08.kacheable.CacheConfig
 import com.github.dave08.kacheable.CacheCoordination
 import com.github.dave08.kacheable.CachePartitionPolicy
 import com.github.dave08.kacheable.CachePublication
-import com.github.dave08.kacheable.InMemoryCacheTelemetry
 import com.github.dave08.kacheable.CacheResilienceConfig
 import com.github.dave08.kacheable.Kacheable
 import com.github.dave08.kacheable.LoadConcurrencyConfig
@@ -119,11 +118,8 @@ val DeadlineMemoryPerformanceSpec by testSuite(testConfig = TestConfig.testScope
             resilience = CacheResilienceConfig(singleFlight = SingleFlightMode.Local, loadTimeout = 5000.milliseconds),
         )
         lateinit var guardedCache: Kacheable
-        measureMemory("memory-guarded-batch-telemetry", BATCH_ITERATIONS, entriesPerCall = BATCH_SIZE, beforeRound = {
-            guardedCache = Kacheable(
-                InMemoryKacheableStore(), configs = mapOf(guardedName to guardedConfig),
-                telemetry = InMemoryCacheTelemetry(),
-            )
+        measureMemory("memory-guarded-batch", BATCH_ITERATIONS, entriesPerCall = BATCH_SIZE, beforeRound = {
+            guardedCache = Kacheable(InMemoryKacheableStore(), configs = mapOf(guardedName to guardedConfig))
         }) {
             var loaded = 0
             for (keys in batchKeys) {
@@ -220,16 +216,14 @@ private suspend fun measureMemory(
     beforeRound: () -> Unit = {},
     round: suspend () -> Unit,
 ) {
-    repeat(WARMUP_ROUNDS) {
-        beforeRound()
-        round()
-    }
-    val samples = List(MEASURE_ROUNDS) {
+    suspend fun runOne(): Double {
         beforeRound()
         val started = System.nanoTime()
         round()
-        (System.nanoTime() - started).toDouble() / operations
+        return (System.nanoTime() - started).toDouble() / operations
     }
+    repeat(WARMUP_ROUNDS) { runOne() }
+    val samples = List(MEASURE_ROUNDS) { runOne() }
     val median = samples.sorted()[samples.size / 2]
     println(
         "KACHEABLE_PERF $name ns_per_op=${formatNs(median)} sample_operations=$operations " +

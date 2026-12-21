@@ -214,16 +214,25 @@ class CacheResult<R> @PublishedApi internal constructor(
     @PublishedApi internal val enumReturn: EnumMemberCacheReturn<*>?,
 )
 
-@PublishedApi
-internal data class PlannedStorage<R>(
+internal class PlannedStorage<R>(
+    val name: String,
     val storage: CacheStorage,
     val returnView: CacheReturn<R, *>,
-    val loadConcurrency: LoadConcurrencyGroup? = null,
-)
+    val loadConcurrency: LoadConcurrencyGroup?,
+) {
+    // Shared by every reference to this declaration, independent of key arguments and requests.
+    val start = CacheOperationDescriptor(name, storage.toTelemetryKind(), loadConcurrency?.name)
+    val invalidate = CacheStep.Maintenance(name, storage.toTelemetryKind(), CacheMaintenanceOperation.InvalidateEntry)
+}
 
-private fun <R> PlannedStorage<R>.withLoadConcurrency(
-    group: LoadConcurrencyGroup?,
-): PlannedStorage<R> = copy(loadConcurrency = group)
+internal class PlannedEntryRef(
+    val plan: PlannedStorage<*>,
+    override val cacheArgs: PrimarySecondaryCacheArgs,
+) : StoredCacheEntryRef<CacheStorage> {
+    override val name = plan.name
+    override val storage = plan.storage
+    override val loadConcurrency = plan.loadConcurrency
+}
 
 @PublishedApi
 internal inline fun <reified R> cacheResult(): CacheResult<R> =
@@ -669,34 +678,36 @@ fun <I1, I2, I3, I4, I5, K1, P : KeyPart<K1>> partitioned(
     key: P,
 ): PartitionedKeyShape5x1<I1, I2, I3, I4, I5, K1, P> = PartitionedKeyShape5x1(partition, key)
 
-@PublishedApi
-internal fun <R> planExact(
+private fun <R> planExact(
+    name: String,
     result: CacheResult<R>,
     storage: ExactStoragePlan<R>,
+    loadConcurrency: LoadConcurrencyGroup?,
 ): PlannedStorage<R> =
     when (storage) {
         is AutoStoragePlan,
         is ExactValueStoragePlan<R>,
-        -> PlannedStorage(CacheStorage.String, result.valueReturn)
+        -> PlannedStorage(name, CacheStorage.String, result.valueReturn, loadConcurrency)
     }
 
 @Suppress("UNCHECKED_CAST")
-@PublishedApi
-internal fun <R> planIndexed(
+private fun <R> planIndexed(
+    name: String,
     result: CacheResult<R>,
     storage: IndexedStoragePlan<R>,
     hasMatchableEntryParts: Boolean,
+    loadConcurrency: LoadConcurrencyGroup?,
 ): PlannedStorage<R> =
     when (storage) {
         is AutoStoragePlan -> when {
-            hasMatchableEntryParts -> PlannedStorage(CacheStorage.HashMap, result.valueReturn)
-            !result.isNullable && result.resultClass == Boolean::class -> PlannedStorage(CacheStorage.Set, IsMemberCacheReturn() as CacheReturn<R, *>)
-            !result.isNullable && result.enumReturn != null -> PlannedStorage(CacheStorage.Set, result.enumReturn as CacheReturn<R, *>)
-            else -> PlannedStorage(CacheStorage.HashMap, result.valueReturn)
+            hasMatchableEntryParts -> PlannedStorage(name, CacheStorage.HashMap, result.valueReturn, loadConcurrency)
+            !result.isNullable && result.resultClass == Boolean::class -> PlannedStorage(name, CacheStorage.Set, IsMemberCacheReturn() as CacheReturn<R, *>, loadConcurrency)
+            !result.isNullable && result.enumReturn != null -> PlannedStorage(name, CacheStorage.Set, result.enumReturn as CacheReturn<R, *>, loadConcurrency)
+            else -> PlannedStorage(name, CacheStorage.HashMap, result.valueReturn, loadConcurrency)
         }
-        is IndexedValueStoragePlan<R> -> PlannedStorage(CacheStorage.HashMap, result.valueReturn)
-        is MembershipStoragePlan -> PlannedStorage(CacheStorage.Set, IsMemberCacheReturn(storage.cacheFalse) as CacheReturn<R, *>)
-        is EnumMembershipStoragePlan<*> -> PlannedStorage(CacheStorage.Set, storage.returnView as CacheReturn<R, *>)
+        is IndexedValueStoragePlan<R> -> PlannedStorage(name, CacheStorage.HashMap, result.valueReturn, loadConcurrency)
+        is MembershipStoragePlan -> PlannedStorage(name, CacheStorage.Set, IsMemberCacheReturn(storage.cacheFalse) as CacheReturn<R, *>, loadConcurrency)
+        is EnumMembershipStoragePlan<*> -> PlannedStorage(name, CacheStorage.Set, storage.returnView as CacheReturn<R, *>, loadConcurrency)
     }
 
 @PublishedApi
@@ -725,26 +736,6 @@ internal inline fun <reified R> enumMemberReturnOrNull(): EnumMemberCacheReturn<
     )
 }
 
-private fun entryRef(
-    name: String,
-    storage: CacheStorage,
-    loadConcurrency: LoadConcurrencyGroup?,
-    partitionPartArgs: List<CacheArgs>,
-    partitionPartNames: List<String?>,
-    itemKeyPartArgs: List<CacheArgs> = emptyList(),
-    itemKeyPartNames: List<String?> = emptyList(),
-): StoredCacheEntryRef<CacheStorage> = StoredEntryRef(
-    name = name,
-    cacheArgs = cacheArgs(
-        primaryPartArgs = partitionPartArgs,
-        primaryPartNames = partitionPartNames,
-        secondaryPartArgs = itemKeyPartArgs,
-        secondaryPartNames = itemKeyPartNames,
-    ),
-    storage = storage,
-    loadConcurrency = loadConcurrency,
-)
-
 private fun partRef(
     name: String,
     storage: CacheStorage,
@@ -763,21 +754,20 @@ private fun partRef(
 )
 
 private fun <R> cacheEntryRef(
-    name: String,
     plannedStorage: PlannedStorage<R>,
     partitionPartArgs: List<CacheArgs>,
     partitionPartNames: List<String?>,
     itemKeyPartArgs: List<CacheArgs> = emptyList(),
     itemKeyPartNames: List<String?> = emptyList(),
 ): CacheEntryRef<R> = ValueCacheEntryRef(
-    entryRef = entryRef(
-        name = name,
-        storage = plannedStorage.storage,
-        loadConcurrency = plannedStorage.loadConcurrency,
-        partitionPartArgs = partitionPartArgs,
-        partitionPartNames = partitionPartNames,
-        itemKeyPartArgs = itemKeyPartArgs,
-        itemKeyPartNames = itemKeyPartNames,
+    entryRef = PlannedEntryRef(
+        plan = plannedStorage,
+        cacheArgs = cacheArgs(
+            primaryPartArgs = partitionPartArgs,
+            primaryPartNames = partitionPartNames,
+            secondaryPartArgs = itemKeyPartArgs,
+            secondaryPartNames = itemKeyPartNames,
+        ),
     ),
     returnView = plannedStorage.returnView,
 )
@@ -822,7 +812,7 @@ fun <R> cacheKey(
     key: ExactKeyShape0,
     storage: ExactStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
-): ExactCacheKey0<R> = ExactCacheKey0(name, planExact(returns, storage).withLoadConcurrency(loadConcurrency))
+): ExactCacheKey0<R> = ExactCacheKey0(name, planExact(name, returns, storage, loadConcurrency))
 
 fun <R, P1> cacheKey(
     name: String,
@@ -830,7 +820,7 @@ fun <R, P1> cacheKey(
     key: ExactKeyShape1<P1>,
     storage: ExactStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
-): ExactCacheKey1<P1, R> = ExactCacheKey1(name, key.key, planExact(returns, storage).withLoadConcurrency(loadConcurrency))
+): ExactCacheKey1<P1, R> = ExactCacheKey1(name, key.key, planExact(name, returns, storage, loadConcurrency))
 
 fun <R, P1, P2> cacheKey(
     name: String,
@@ -838,7 +828,7 @@ fun <R, P1, P2> cacheKey(
     key: ExactKeyShape2<P1, P2>,
     storage: ExactStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
-): ExactCacheKey2<P1, P2, R> = ExactCacheKey2(name, key.key, planExact(returns, storage).withLoadConcurrency(loadConcurrency))
+): ExactCacheKey2<P1, P2, R> = ExactCacheKey2(name, key.key, planExact(name, returns, storage, loadConcurrency))
 
 fun <R, P1, P2, P3> cacheKey(
     name: String,
@@ -846,7 +836,7 @@ fun <R, P1, P2, P3> cacheKey(
     key: ExactKeyShape3<P1, P2, P3>,
     storage: ExactStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
-): ExactCacheKey3<P1, P2, P3, R> = ExactCacheKey3(name, key.key, planExact(returns, storage).withLoadConcurrency(loadConcurrency))
+): ExactCacheKey3<P1, P2, P3, R> = ExactCacheKey3(name, key.key, planExact(name, returns, storage, loadConcurrency))
 
 fun <R, P1, P2, P3, P4> cacheKey(
     name: String,
@@ -854,7 +844,7 @@ fun <R, P1, P2, P3, P4> cacheKey(
     key: ExactKeyShape4<P1, P2, P3, P4>,
     storage: ExactStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
-): ExactCacheKey4<P1, P2, P3, P4, R> = ExactCacheKey4(name, key.key, planExact(returns, storage).withLoadConcurrency(loadConcurrency))
+): ExactCacheKey4<P1, P2, P3, P4, R> = ExactCacheKey4(name, key.key, planExact(name, returns, storage, loadConcurrency))
 
 fun <R, P1, P2, P3, P4, P5> cacheKey(
     name: String,
@@ -862,7 +852,7 @@ fun <R, P1, P2, P3, P4, P5> cacheKey(
     key: ExactKeyShape5<P1, P2, P3, P4, P5>,
     storage: ExactStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
-): ExactCacheKey5<P1, P2, P3, P4, P5, R> = ExactCacheKey5(name, key.key, planExact(returns, storage).withLoadConcurrency(loadConcurrency))
+): ExactCacheKey5<P1, P2, P3, P4, P5, R> = ExactCacheKey5(name, key.key, planExact(name, returns, storage, loadConcurrency))
 
 fun <R, P1, P2, P3, P4, P5, P6> cacheKey(
     name: String,
@@ -870,7 +860,7 @@ fun <R, P1, P2, P3, P4, P5, P6> cacheKey(
     key: ExactKeyShape6<P1, P2, P3, P4, P5, P6>,
     storage: ExactStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
-): ExactCacheKey6<P1, P2, P3, P4, P5, P6, R> = ExactCacheKey6(name, key.key, planExact(returns, storage).withLoadConcurrency(loadConcurrency))
+): ExactCacheKey6<P1, P2, P3, P4, P5, P6, R> = ExactCacheKey6(name, key.key, planExact(name, returns, storage, loadConcurrency))
 
 /**
  * Creates a typed cache key. Partitioned shapes allow invalidating a partition or matching entry
@@ -883,7 +873,7 @@ fun <R, I1, K1, P : KeyPart<K1>> cacheKey(
     storage: IndexedStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
 ): PartitionedCacheKey1x1<I1, K1, R, P> =
-    PartitionedCacheKey1x1(name, key.partition, key.itemKey, planIndexed(returns, storage, key.hasMatchableEntryParts).withLoadConcurrency(loadConcurrency))
+    PartitionedCacheKey1x1(name, key.partition, key.itemKey, planIndexed(name, returns, storage, key.hasMatchableEntryParts, loadConcurrency))
 
 /**
  * Creates a typed single-partition cache key. Entries share one implicit cache-wide partition.
@@ -895,7 +885,7 @@ fun <R, K1, P : KeyPart<K1>> cacheKey(
     storage: IndexedStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
 ): SinglePartitionCacheKey1<K1, R, P> =
-    SinglePartitionCacheKey1(name, key.itemKey, planIndexed(returns, storage, key.hasMatchableEntryParts).withLoadConcurrency(loadConcurrency))
+    SinglePartitionCacheKey1(name, key.itemKey, planIndexed(name, returns, storage, key.hasMatchableEntryParts, loadConcurrency))
 
 fun <R, K1, K2> cacheKey(
     name: String,
@@ -904,7 +894,7 @@ fun <R, K1, K2> cacheKey(
     storage: IndexedStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
 ): SinglePartitionCacheKey2<K1, K2, R> =
-    SinglePartitionCacheKey2(name, key.itemKey, planIndexed(returns, storage, key.hasMatchableEntryParts).withLoadConcurrency(loadConcurrency))
+    SinglePartitionCacheKey2(name, key.itemKey, planIndexed(name, returns, storage, key.hasMatchableEntryParts, loadConcurrency))
 
 fun <R, K1, K2, K3> cacheKey(
     name: String,
@@ -913,7 +903,7 @@ fun <R, K1, K2, K3> cacheKey(
     storage: IndexedStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
 ): SinglePartitionCacheKey3<K1, K2, K3, R> =
-    SinglePartitionCacheKey3(name, key.itemKey, planIndexed(returns, storage, key.hasMatchableEntryParts).withLoadConcurrency(loadConcurrency))
+    SinglePartitionCacheKey3(name, key.itemKey, planIndexed(name, returns, storage, key.hasMatchableEntryParts, loadConcurrency))
 
 fun <R, K1, K2, K3, K4> cacheKey(
     name: String,
@@ -922,7 +912,7 @@ fun <R, K1, K2, K3, K4> cacheKey(
     storage: IndexedStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
 ): SinglePartitionCacheKey4<K1, K2, K3, K4, R> =
-    SinglePartitionCacheKey4(name, key.itemKey, planIndexed(returns, storage, key.hasMatchableEntryParts).withLoadConcurrency(loadConcurrency))
+    SinglePartitionCacheKey4(name, key.itemKey, planIndexed(name, returns, storage, key.hasMatchableEntryParts, loadConcurrency))
 
 fun <R, K1, K2, K3, K4, K5> cacheKey(
     name: String,
@@ -931,7 +921,7 @@ fun <R, K1, K2, K3, K4, K5> cacheKey(
     storage: IndexedStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
 ): SinglePartitionCacheKey5<K1, K2, K3, K4, K5, R> =
-    SinglePartitionCacheKey5(name, key.itemKey, planIndexed(returns, storage, key.hasMatchableEntryParts).withLoadConcurrency(loadConcurrency))
+    SinglePartitionCacheKey5(name, key.itemKey, planIndexed(name, returns, storage, key.hasMatchableEntryParts, loadConcurrency))
 
 fun <R, K1, K2, K3, K4, K5, K6> cacheKey(
     name: String,
@@ -940,7 +930,7 @@ fun <R, K1, K2, K3, K4, K5, K6> cacheKey(
     storage: IndexedStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
 ): SinglePartitionCacheKey6<K1, K2, K3, K4, K5, K6, R> =
-    SinglePartitionCacheKey6(name, key.itemKey, planIndexed(returns, storage, key.hasMatchableEntryParts).withLoadConcurrency(loadConcurrency))
+    SinglePartitionCacheKey6(name, key.itemKey, planIndexed(name, returns, storage, key.hasMatchableEntryParts, loadConcurrency))
 
 fun <R, I1, K1, K2> cacheKey(
     name: String,
@@ -949,7 +939,7 @@ fun <R, I1, K1, K2> cacheKey(
     storage: IndexedStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
 ): PartitionedCacheKey1x2<I1, K1, K2, R> =
-    PartitionedCacheKey1x2(name, key.partition, key.itemKey, planIndexed(returns, storage, key.hasMatchableEntryParts).withLoadConcurrency(loadConcurrency))
+    PartitionedCacheKey1x2(name, key.partition, key.itemKey, planIndexed(name, returns, storage, key.hasMatchableEntryParts, loadConcurrency))
 
 fun <R, I1, K1, K2, K3> cacheKey(
     name: String,
@@ -958,7 +948,7 @@ fun <R, I1, K1, K2, K3> cacheKey(
     storage: IndexedStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
 ): PartitionedCacheKey1x3<I1, K1, K2, K3, R> =
-    PartitionedCacheKey1x3(name, key.partition, key.itemKey, planIndexed(returns, storage, key.hasMatchableEntryParts).withLoadConcurrency(loadConcurrency))
+    PartitionedCacheKey1x3(name, key.partition, key.itemKey, planIndexed(name, returns, storage, key.hasMatchableEntryParts, loadConcurrency))
 
 fun <R, I1, K1, K2, K3, K4> cacheKey(
     name: String,
@@ -967,7 +957,7 @@ fun <R, I1, K1, K2, K3, K4> cacheKey(
     storage: IndexedStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
 ): PartitionedCacheKey1x4<I1, K1, K2, K3, K4, R> =
-    PartitionedCacheKey1x4(name, key.partition, key.itemKey, planIndexed(returns, storage, key.hasMatchableEntryParts).withLoadConcurrency(loadConcurrency))
+    PartitionedCacheKey1x4(name, key.partition, key.itemKey, planIndexed(name, returns, storage, key.hasMatchableEntryParts, loadConcurrency))
 
 fun <R, I1, K1, K2, K3, K4, K5> cacheKey(
     name: String,
@@ -976,7 +966,7 @@ fun <R, I1, K1, K2, K3, K4, K5> cacheKey(
     storage: IndexedStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
 ): PartitionedCacheKey1x5<I1, K1, K2, K3, K4, K5, R> =
-    PartitionedCacheKey1x5(name, key.partition, key.itemKey, planIndexed(returns, storage, key.hasMatchableEntryParts).withLoadConcurrency(loadConcurrency))
+    PartitionedCacheKey1x5(name, key.partition, key.itemKey, planIndexed(name, returns, storage, key.hasMatchableEntryParts, loadConcurrency))
 
 fun <R, I1, I2, K1, P : KeyPart<K1>> cacheKey(
     name: String,
@@ -985,7 +975,7 @@ fun <R, I1, I2, K1, P : KeyPart<K1>> cacheKey(
     storage: IndexedStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
 ): PartitionedCacheKey2x1<I1, I2, K1, R, P> =
-    PartitionedCacheKey2x1(name, key.partition, key.itemKey, planIndexed(returns, storage, key.hasMatchableEntryParts).withLoadConcurrency(loadConcurrency))
+    PartitionedCacheKey2x1(name, key.partition, key.itemKey, planIndexed(name, returns, storage, key.hasMatchableEntryParts, loadConcurrency))
 
 fun <R, I1, I2, K1, K2> cacheKey(
     name: String,
@@ -994,7 +984,7 @@ fun <R, I1, I2, K1, K2> cacheKey(
     storage: IndexedStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
 ): PartitionedCacheKey2x2<I1, I2, K1, K2, R> =
-    PartitionedCacheKey2x2(name, key.partition, key.itemKey, planIndexed(returns, storage, key.hasMatchableEntryParts).withLoadConcurrency(loadConcurrency))
+    PartitionedCacheKey2x2(name, key.partition, key.itemKey, planIndexed(name, returns, storage, key.hasMatchableEntryParts, loadConcurrency))
 
 fun <R, I1, I2, K1, K2, K3> cacheKey(
     name: String,
@@ -1003,7 +993,7 @@ fun <R, I1, I2, K1, K2, K3> cacheKey(
     storage: IndexedStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
 ): PartitionedCacheKey2x3<I1, I2, K1, K2, K3, R> =
-    PartitionedCacheKey2x3(name, key.partition, key.itemKey, planIndexed(returns, storage, key.hasMatchableEntryParts).withLoadConcurrency(loadConcurrency))
+    PartitionedCacheKey2x3(name, key.partition, key.itemKey, planIndexed(name, returns, storage, key.hasMatchableEntryParts, loadConcurrency))
 
 fun <R, I1, I2, K1, K2, K3, K4> cacheKey(
     name: String,
@@ -1012,7 +1002,7 @@ fun <R, I1, I2, K1, K2, K3, K4> cacheKey(
     storage: IndexedStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
 ): PartitionedCacheKey2x4<I1, I2, K1, K2, K3, K4, R> =
-    PartitionedCacheKey2x4(name, key.partition, key.itemKey, planIndexed(returns, storage, key.hasMatchableEntryParts).withLoadConcurrency(loadConcurrency))
+    PartitionedCacheKey2x4(name, key.partition, key.itemKey, planIndexed(name, returns, storage, key.hasMatchableEntryParts, loadConcurrency))
 
 fun <R, I1, I2, I3, K1, P : KeyPart<K1>> cacheKey(
     name: String,
@@ -1021,7 +1011,7 @@ fun <R, I1, I2, I3, K1, P : KeyPart<K1>> cacheKey(
     storage: IndexedStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
 ): PartitionedCacheKey3x1<I1, I2, I3, K1, R, P> =
-    PartitionedCacheKey3x1(name, key.partition, key.itemKey, planIndexed(returns, storage, key.hasMatchableEntryParts).withLoadConcurrency(loadConcurrency))
+    PartitionedCacheKey3x1(name, key.partition, key.itemKey, planIndexed(name, returns, storage, key.hasMatchableEntryParts, loadConcurrency))
 
 fun <R, I1, I2, I3, K1, K2> cacheKey(
     name: String,
@@ -1030,7 +1020,7 @@ fun <R, I1, I2, I3, K1, K2> cacheKey(
     storage: IndexedStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
 ): PartitionedCacheKey3x2<I1, I2, I3, K1, K2, R> =
-    PartitionedCacheKey3x2(name, key.partition, key.itemKey, planIndexed(returns, storage, key.hasMatchableEntryParts).withLoadConcurrency(loadConcurrency))
+    PartitionedCacheKey3x2(name, key.partition, key.itemKey, planIndexed(name, returns, storage, key.hasMatchableEntryParts, loadConcurrency))
 
 fun <R, I1, I2, I3, K1, K2, K3> cacheKey(
     name: String,
@@ -1039,7 +1029,7 @@ fun <R, I1, I2, I3, K1, K2, K3> cacheKey(
     storage: IndexedStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
 ): PartitionedCacheKey3x3<I1, I2, I3, K1, K2, K3, R> =
-    PartitionedCacheKey3x3(name, key.partition, key.itemKey, planIndexed(returns, storage, key.hasMatchableEntryParts).withLoadConcurrency(loadConcurrency))
+    PartitionedCacheKey3x3(name, key.partition, key.itemKey, planIndexed(name, returns, storage, key.hasMatchableEntryParts, loadConcurrency))
 
 fun <R, I1, I2, I3, I4, K1, P : KeyPart<K1>> cacheKey(
     name: String,
@@ -1048,7 +1038,7 @@ fun <R, I1, I2, I3, I4, K1, P : KeyPart<K1>> cacheKey(
     storage: IndexedStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
 ): PartitionedCacheKey4x1<I1, I2, I3, I4, K1, R, P> =
-    PartitionedCacheKey4x1(name, key.partition, key.itemKey, planIndexed(returns, storage, key.hasMatchableEntryParts).withLoadConcurrency(loadConcurrency))
+    PartitionedCacheKey4x1(name, key.partition, key.itemKey, planIndexed(name, returns, storage, key.hasMatchableEntryParts, loadConcurrency))
 
 fun <R, I1, I2, I3, I4, K1, K2> cacheKey(
     name: String,
@@ -1057,7 +1047,7 @@ fun <R, I1, I2, I3, I4, K1, K2> cacheKey(
     storage: IndexedStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
 ): PartitionedCacheKey4x2<I1, I2, I3, I4, K1, K2, R> =
-    PartitionedCacheKey4x2(name, key.partition, key.itemKey, planIndexed(returns, storage, key.hasMatchableEntryParts).withLoadConcurrency(loadConcurrency))
+    PartitionedCacheKey4x2(name, key.partition, key.itemKey, planIndexed(name, returns, storage, key.hasMatchableEntryParts, loadConcurrency))
 
 fun <R, I1, I2, I3, I4, I5, K1, P : KeyPart<K1>> cacheKey(
     name: String,
@@ -1066,7 +1056,7 @@ fun <R, I1, I2, I3, I4, I5, K1, P : KeyPart<K1>> cacheKey(
     storage: IndexedStoragePlan<R> = auto(),
     loadConcurrency: LoadConcurrencyGroup? = null,
 ): PartitionedCacheKey5x1<I1, I2, I3, I4, I5, K1, R, P> =
-    PartitionedCacheKey5x1(name, key.partition, key.itemKey, planIndexed(returns, storage, key.hasMatchableEntryParts).withLoadConcurrency(loadConcurrency))
+    PartitionedCacheKey5x1(name, key.partition, key.itemKey, planIndexed(name, returns, storage, key.hasMatchableEntryParts, loadConcurrency))
 
 class ExactCacheKey0<R> @PublishedApi internal constructor(
     private val name: String,
@@ -1075,7 +1065,6 @@ class ExactCacheKey0<R> @PublishedApi internal constructor(
     fun all(): CacheEntryRef<R> = invoke()
 
     operator fun invoke(): CacheEntryRef<R> = cacheEntryRef(
-        name = name,
         plannedStorage = plannedStorage,
         partitionPartArgs = emptyList(),
         partitionPartNames = emptyList(),
@@ -1095,7 +1084,6 @@ class ExactCacheKey1<P1, R> @PublishedApi internal constructor(
     fun all(): CacheAllRef<R> = cacheAllRef(name, plannedStorage)
 
     operator fun invoke(p1: P1): CacheEntryRef<R> = cacheEntryRef(
-        name = name,
         plannedStorage = plannedStorage,
         partitionPartArgs = listOf(key.encodePart(p1)),
         partitionPartNames = listOf(key.name),
@@ -1110,7 +1098,6 @@ class ExactCacheKey2<P1, P2, R> @PublishedApi internal constructor(
     fun all(): CacheAllRef<R> = cacheAllRef(name, plannedStorage)
 
     operator fun invoke(p1: P1, p2: P2): CacheEntryRef<R> = cacheEntryRef(
-        name = name,
         plannedStorage = plannedStorage,
         partitionPartArgs = key.encodeParts(p1, p2),
         partitionPartNames = key.partNames(),
@@ -1125,7 +1112,6 @@ class ExactCacheKey3<P1, P2, P3, R> @PublishedApi internal constructor(
     fun all(): CacheAllRef<R> = cacheAllRef(name, plannedStorage)
 
     operator fun invoke(p1: P1, p2: P2, p3: P3): CacheEntryRef<R> = cacheEntryRef(
-        name = name,
         plannedStorage = plannedStorage,
         partitionPartArgs = key.encodeParts(p1, p2, p3),
         partitionPartNames = key.partNames(),
@@ -1140,7 +1126,6 @@ class ExactCacheKey4<P1, P2, P3, P4, R> @PublishedApi internal constructor(
     fun all(): CacheAllRef<R> = cacheAllRef(name, plannedStorage)
 
     operator fun invoke(p1: P1, p2: P2, p3: P3, p4: P4): CacheEntryRef<R> = cacheEntryRef(
-        name = name,
         plannedStorage = plannedStorage,
         partitionPartArgs = key.encodeParts(p1, p2, p3, p4),
         partitionPartNames = key.partNames(),
@@ -1155,7 +1140,6 @@ class ExactCacheKey5<P1, P2, P3, P4, P5, R> @PublishedApi internal constructor(
     fun all(): CacheAllRef<R> = cacheAllRef(name, plannedStorage)
 
     operator fun invoke(p1: P1, p2: P2, p3: P3, p4: P4, p5: P5): CacheEntryRef<R> = cacheEntryRef(
-        name = name,
         plannedStorage = plannedStorage,
         partitionPartArgs = key.encodeParts(p1, p2, p3, p4, p5),
         partitionPartNames = key.partNames(),
@@ -1170,7 +1154,6 @@ class ExactCacheKey6<P1, P2, P3, P4, P5, P6, R> @PublishedApi internal construct
     fun all(): CacheAllRef<R> = cacheAllRef(name, plannedStorage)
 
     operator fun invoke(p1: P1, p2: P2, p3: P3, p4: P4, p5: P5, p6: P6): CacheEntryRef<R> = cacheEntryRef(
-        name = name,
         plannedStorage = plannedStorage,
         partitionPartArgs = key.encodeParts(p1, p2, p3, p4, p5, p6),
         partitionPartNames = key.partNames(),
@@ -1191,7 +1174,6 @@ class SinglePartitionCacheKey1<K1, R, P : KeyPart<K1>> @PublishedApi internal co
 
     operator fun invoke(k1: K1): PartitionCacheEntryRef<K1, R, P> = PartitionCacheEntryRef(
         ref = cacheEntryRef(
-            name = name,
             plannedStorage = plannedStorage,
             partitionPartArgs = emptyList(),
             partitionPartNames = emptyList(),
@@ -1228,7 +1210,6 @@ class SinglePartitionCacheKey2<K1, K2, R> @PublishedApi internal constructor(
     fun all(): CacheAllRef<R> = singlePartitionAllRef(name, plannedStorage)
 
     operator fun invoke(k1: K1, k2: K2): CacheEntryRef<R> = cacheEntryRef(
-        name = name,
         plannedStorage = plannedStorage,
         partitionPartArgs = emptyList(),
         partitionPartNames = emptyList(),
@@ -1261,7 +1242,6 @@ class SinglePartitionCacheKey3<K1, K2, K3, R> @PublishedApi internal constructor
     fun all(): CacheAllRef<R> = singlePartitionAllRef(name, plannedStorage)
 
     operator fun invoke(k1: K1, k2: K2, k3: K3): CacheEntryRef<R> = cacheEntryRef(
-        name = name,
         plannedStorage = plannedStorage,
         partitionPartArgs = emptyList(),
         partitionPartNames = emptyList(),
@@ -1289,7 +1269,6 @@ class SinglePartitionCacheKey4<K1, K2, K3, K4, R> @PublishedApi internal constru
     fun all(): CacheAllRef<R> = singlePartitionAllRef(name, plannedStorage)
 
     operator fun invoke(k1: K1, k2: K2, k3: K3, k4: K4): CacheEntryRef<R> = cacheEntryRef(
-        name = name,
         plannedStorage = plannedStorage,
         partitionPartArgs = emptyList(),
         partitionPartNames = emptyList(),
@@ -1317,7 +1296,6 @@ class SinglePartitionCacheKey5<K1, K2, K3, K4, K5, R> @PublishedApi internal con
     fun all(): CacheAllRef<R> = singlePartitionAllRef(name, plannedStorage)
 
     operator fun invoke(k1: K1, k2: K2, k3: K3, k4: K4, k5: K5): CacheEntryRef<R> = cacheEntryRef(
-        name = name,
         plannedStorage = plannedStorage,
         partitionPartArgs = emptyList(),
         partitionPartNames = emptyList(),
@@ -1345,7 +1323,6 @@ class SinglePartitionCacheKey6<K1, K2, K3, K4, K5, K6, R> @PublishedApi internal
     fun all(): CacheAllRef<R> = singlePartitionAllRef(name, plannedStorage)
 
     operator fun invoke(k1: K1, k2: K2, k3: K3, k4: K4, k5: K5, k6: K6): CacheEntryRef<R> = cacheEntryRef(
-        name = name,
         plannedStorage = plannedStorage,
         partitionPartArgs = emptyList(),
         partitionPartNames = emptyList(),
@@ -1380,7 +1357,6 @@ class PartitionedCacheKey1x1<I1, K1, R, P : KeyPart<K1>> @PublishedApi internal 
 
     operator fun invoke(i1: I1, k1: K1): PartitionCacheEntryRef<K1, R, P> = PartitionCacheEntryRef(
         ref = cacheEntryRef(
-            name = name,
             plannedStorage = plannedStorage,
             partitionPartArgs = listOf(partition.encodePart(i1)),
             partitionPartNames = listOf(partition.name),
@@ -1418,7 +1394,6 @@ class PartitionedCacheKey1x2<I1, K1, K2, R> @PublishedApi internal constructor(
     fun all(): CacheAllRef<R> = cacheAllRef(name, plannedStorage)
 
     operator fun invoke(i1: I1, k1: K1, k2: K2): CacheEntryRef<R> = cacheEntryRef(
-        name = name,
         plannedStorage = plannedStorage,
         partitionPartArgs = listOf(partition.encodePart(i1)),
         partitionPartNames = listOf(partition.name),
@@ -1452,7 +1427,6 @@ class PartitionedCacheKey1x3<I1, K1, K2, K3, R> @PublishedApi internal construct
     fun all(): CacheAllRef<R> = cacheAllRef(name, plannedStorage)
 
     operator fun invoke(i1: I1, k1: K1, k2: K2, k3: K3): CacheEntryRef<R> = cacheEntryRef(
-        name = name,
         plannedStorage = plannedStorage,
         partitionPartArgs = listOf(partition.encodePart(i1)),
         partitionPartNames = listOf(partition.name),
@@ -1486,7 +1460,6 @@ class PartitionedCacheKey1x4<I1, K1, K2, K3, K4, R> @PublishedApi internal const
     fun all(): CacheAllRef<R> = cacheAllRef(name, plannedStorage)
 
     operator fun invoke(i1: I1, k1: K1, k2: K2, k3: K3, k4: K4): CacheEntryRef<R> = cacheEntryRef(
-        name = name,
         plannedStorage = plannedStorage,
         partitionPartArgs = listOf(partition.encodePart(i1)),
         partitionPartNames = listOf(partition.name),
@@ -1520,7 +1493,6 @@ class PartitionedCacheKey1x5<I1, K1, K2, K3, K4, K5, R> @PublishedApi internal c
     fun all(): CacheAllRef<R> = cacheAllRef(name, plannedStorage)
 
     operator fun invoke(i1: I1, k1: K1, k2: K2, k3: K3, k4: K4, k5: K5): CacheEntryRef<R> = cacheEntryRef(
-        name = name,
         plannedStorage = plannedStorage,
         partitionPartArgs = listOf(partition.encodePart(i1)),
         partitionPartNames = listOf(partition.name),
@@ -1560,7 +1532,6 @@ class PartitionedCacheKey2x1<I1, I2, K1, R, P : KeyPart<K1>> @PublishedApi inter
 
     operator fun invoke(i1: I1, i2: I2, k1: K1): PartitionCacheEntryRef<K1, R, P> = PartitionCacheEntryRef(
         ref = cacheEntryRef(
-            name = name,
             plannedStorage = plannedStorage,
             partitionPartArgs = partition.encodeParts(i1, i2),
             partitionPartNames = partition.partNames(),
@@ -1589,7 +1560,6 @@ class PartitionedCacheKey2x2<I1, I2, K1, K2, R> @PublishedApi internal construct
     fun all(): CacheAllRef<R> = cacheAllRef(name, plannedStorage)
 
     operator fun invoke(i1: I1, i2: I2, k1: K1, k2: K2): CacheEntryRef<R> = cacheEntryRef(
-        name = name,
         plannedStorage = plannedStorage,
         partitionPartArgs = partition.encodeParts(i1, i2),
         partitionPartNames = partition.partNames(),
@@ -1623,7 +1593,6 @@ class PartitionedCacheKey2x3<I1, I2, K1, K2, K3, R> @PublishedApi internal const
     fun all(): CacheAllRef<R> = cacheAllRef(name, plannedStorage)
 
     operator fun invoke(i1: I1, i2: I2, k1: K1, k2: K2, k3: K3): CacheEntryRef<R> = cacheEntryRef(
-        name = name,
         plannedStorage = plannedStorage,
         partitionPartArgs = partition.encodeParts(i1, i2),
         partitionPartNames = partition.partNames(),
@@ -1657,7 +1626,6 @@ class PartitionedCacheKey2x4<I1, I2, K1, K2, K3, K4, R> @PublishedApi internal c
     fun all(): CacheAllRef<R> = cacheAllRef(name, plannedStorage)
 
     operator fun invoke(i1: I1, i2: I2, k1: K1, k2: K2, k3: K3, k4: K4): CacheEntryRef<R> = cacheEntryRef(
-        name = name,
         plannedStorage = plannedStorage,
         partitionPartArgs = partition.encodeParts(i1, i2),
         partitionPartNames = partition.partNames(),
@@ -1697,7 +1665,6 @@ class PartitionedCacheKey3x1<I1, I2, I3, K1, R, P : KeyPart<K1>> @PublishedApi i
 
     operator fun invoke(i1: I1, i2: I2, i3: I3, k1: K1): PartitionCacheEntryRef<K1, R, P> = PartitionCacheEntryRef(
         ref = cacheEntryRef(
-            name = name,
             plannedStorage = plannedStorage,
             partitionPartArgs = partition.encodeParts(i1, i2, i3),
             partitionPartNames = partition.partNames(),
@@ -1726,7 +1693,6 @@ class PartitionedCacheKey3x2<I1, I2, I3, K1, K2, R> @PublishedApi internal const
     fun all(): CacheAllRef<R> = cacheAllRef(name, plannedStorage)
 
     operator fun invoke(i1: I1, i2: I2, i3: I3, k1: K1, k2: K2): CacheEntryRef<R> = cacheEntryRef(
-        name = name,
         plannedStorage = plannedStorage,
         partitionPartArgs = partition.encodeParts(i1, i2, i3),
         partitionPartNames = partition.partNames(),
@@ -1760,7 +1726,6 @@ class PartitionedCacheKey3x3<I1, I2, I3, K1, K2, K3, R> @PublishedApi internal c
     fun all(): CacheAllRef<R> = cacheAllRef(name, plannedStorage)
 
     operator fun invoke(i1: I1, i2: I2, i3: I3, k1: K1, k2: K2, k3: K3): CacheEntryRef<R> = cacheEntryRef(
-        name = name,
         plannedStorage = plannedStorage,
         partitionPartArgs = partition.encodeParts(i1, i2, i3),
         partitionPartNames = partition.partNames(),
@@ -1791,7 +1756,6 @@ class PartitionedCacheKey4x1<I1, I2, I3, I4, K1, R, P : KeyPart<K1>> @PublishedA
 
     operator fun invoke(i1: I1, i2: I2, i3: I3, i4: I4, k1: K1): PartitionCacheEntryRef<K1, R, P> = PartitionCacheEntryRef(
         ref = cacheEntryRef(
-            name = name,
             plannedStorage = plannedStorage,
             partitionPartArgs = partition.encodeParts(i1, i2, i3, i4),
             partitionPartNames = partition.partNames(),
@@ -1820,7 +1784,6 @@ class PartitionedCacheKey4x2<I1, I2, I3, I4, K1, K2, R> @PublishedApi internal c
     fun all(): CacheAllRef<R> = cacheAllRef(name, plannedStorage)
 
     operator fun invoke(i1: I1, i2: I2, i3: I3, i4: I4, k1: K1, k2: K2): CacheEntryRef<R> = cacheEntryRef(
-        name = name,
         plannedStorage = plannedStorage,
         partitionPartArgs = partition.encodeParts(i1, i2, i3, i4),
         partitionPartNames = partition.partNames(),
@@ -1860,7 +1823,6 @@ class PartitionedCacheKey5x1<I1, I2, I3, I4, I5, K1, R, P : KeyPart<K1>> @Publis
 
     operator fun invoke(i1: I1, i2: I2, i3: I3, i4: I4, i5: I5, k1: K1): PartitionCacheEntryRef<K1, R, P> = PartitionCacheEntryRef(
         ref = cacheEntryRef(
-            name = name,
             plannedStorage = plannedStorage,
             partitionPartArgs = partition.encodeParts(i1, i2, i3, i4, i5),
             partitionPartNames = partition.partNames(),

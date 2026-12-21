@@ -3,15 +3,20 @@ allprojects {
         if (project.name == 'kacheable-lettuce') {
             def sourceDirectory = rootProject.file(rootProject.findProperty('performanceSourceDir') ?: 'benchmarks/src')
             kotlin.sourceSets.test.kotlin.srcDir(sourceDirectory)
+            def benchmarkDirectory = rootProject.file(rootProject.findProperty('performanceBenchmarkDir') ?: 'benchmarks')
+            def telemetry = rootProject.findProperty('telemetryWorkload')
             if (rootProject.findProperty('performanceAcceptanceSession') == 'true') {
                 // The benchmark suites explicitly set real clocks on both revisions.
                 kotlin.sourceSets.test.kotlin.exclude('kacheable/RedisTestSession.kt')
             }
-            def telemetry = rootProject.findProperty('telemetryWorkload')
             if (telemetry) {
                 def reference = rootProject.findProperty('telemetryReference')
-                kotlin.sourceSets.test.kotlin.srcDir(new File(telemetry, "workload"))
-                kotlin.sourceSets.test.kotlin.srcDir(reference ?: new File(telemetry, "adapters"))
+                kotlin.sourceSets.test.kotlin.srcDir(new File(rootProject.file(telemetry), "workload"))
+                // The old factory injected telemetry into the cache instead of the request context.
+                if (!rootProject.file('kacheable-core/src/main/kotlin/com/github/dave08/kacheable/Observer.kt').isFile()) {
+                    kotlin.sourceSets.test.kotlin.srcDir(new File(benchmarkDirectory, 'telemetry/bindings/native'))
+                }
+                kotlin.sourceSets.test.kotlin.srcDir(reference ?: rootProject.file("benchmarks/telemetry/adapters"))
                 // Pin the SDKs for both sides, including releases without version catalog entries.
                 dependencies {
                     testImplementation "io.micrometer:micrometer-registry-prometheus:1.15.4"
@@ -22,6 +27,25 @@ allprojects {
                         testImplementation project(':kacheable-opentelemetry')
                     }
                 }
+
+                // Use the test runtime classpath, but keep the Gradle test runner, Redis work
+                // and every other adapter out of each measured JVM's compilation profile.
+                def runtime = sourceSets.test.runtimeClasspath
+                def launcher = javaToolchains.launcherFor(java.toolchain)
+                def scenarios = (rootProject.findProperty('telemetryScenarios') ?: 'mixed').split(',')
+                def workers = scenarios.collect { scenario ->
+                    tasks.register("telemetry-${scenario}", JavaExec) {
+                        dependsOn 'testClasses'
+                        classpath = runtime
+                        javaLauncher.set(launcher)
+                        mainClass.set('kacheable.TelemetryPerformanceSpecKt')
+                        minHeapSize = '512m'
+                        maxHeapSize = '512m'
+                        systemProperty 'kotlinx.coroutines.debug', 'off'
+                        args scenario
+                    }
+                }
+                tasks.register('telemetryAcceptance') { dependsOn workers }
             }
             tasks.withType(Test).configureEach {
                 testLogging.showStandardStreams = true

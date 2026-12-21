@@ -2,8 +2,9 @@ package com.github.dave08.kacheable.internal.storage
 
 import com.github.dave08.kacheable.CacheReturn
 import com.github.dave08.kacheable.CacheStorage
-import com.github.dave08.kacheable.StoredCacheEntryRef
+import com.github.dave08.kacheable.Observer
 import com.github.dave08.kacheable.StoredCacheAllRef
+import com.github.dave08.kacheable.StoredCacheEntryRef
 import com.github.dave08.kacheable.StoredCachePartRef
 import com.github.dave08.kacheable.internal.storage.hash.BlockingHashMapTypedStorage
 import com.github.dave08.kacheable.internal.storage.set.BlockingSetTypedStorage
@@ -22,6 +23,7 @@ internal interface BlockingTypedStorage<S : CacheStorage> {
         entryRef: StoredCacheEntryRef<S>,
         returnView: CacheReturn<R, *>,
         saveResultIf: (R) -> Boolean,
+        observation: Observer,
         block: () -> R,
     ): R
 }

@@ -2,33 +2,27 @@
 
 package com.github.dave08.kacheable.internal.snapshot
 
+import com.github.dave08.kacheable.internal.enabled
 import com.github.dave08.kacheable.CacheConfig
+import com.github.dave08.kacheable.CacheMaintenanceOperation
 import com.github.dave08.kacheable.CacheNamingStrategy
+import com.github.dave08.kacheable.CacheSnapshotConfig
 import com.github.dave08.kacheable.CacheSnapshotPart
 import com.github.dave08.kacheable.CacheSnapshotRef
 import com.github.dave08.kacheable.CacheSnapshotSlot
 import com.github.dave08.kacheable.CacheSnapshotStore
-import com.github.dave08.kacheable.CacheMaintenanceOperation
-import com.github.dave08.kacheable.CacheMaintenanceResult
+import com.github.dave08.kacheable.CacheStep
 import com.github.dave08.kacheable.CacheStorageKind
-import com.github.dave08.kacheable.NoopCacheTelemetry
+import com.github.dave08.kacheable.ExpiryType
+import com.github.dave08.kacheable.internal.runBlockingObserved
 import com.github.dave08.kacheable.SnapshotRestore
 import com.github.dave08.kacheable.SnapshotRetention
+import com.github.dave08.kacheable.internal.currentObserver
 import com.github.dave08.kacheable.internal.storage.CacheEntryNamer
-import com.github.dave08.kacheable.internal.CacheTelemetryRuntime
 import com.github.dave08.kacheable.internal.storage.StoreEntryName
 import com.github.dave08.kacheable.primaryKey
 import com.github.dave08.kacheable.store.HashFieldEntry
 import com.github.dave08.kacheable.store.KacheableStore
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
@@ -36,6 +30,14 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 import kotlin.time.Clock
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 
 internal class CacheSnapshotCoordinator(
     private val store: KacheableStore,
@@ -44,7 +46,6 @@ internal class CacheSnapshotCoordinator(
     namingStrategy: CacheNamingStrategy,
     private val scope: CoroutineScope,
     private val clock: Clock = Clock.System,
-    private val telemetryRuntime: CacheTelemetryRuntime = CacheTelemetryRuntime(NoopCacheTelemetry, null),
 ) {
     private val entryNamer = CacheEntryNamer(namingStrategy)
     private val restoredChunks = ConcurrentHashMap<String, MutableSet<String>>()
@@ -56,7 +57,9 @@ internal class CacheSnapshotCoordinator(
     fun start() {
         snapshotConfigs.values.forEach { config ->
             when (config.snapshot?.restore) {
-                SnapshotRestore.Blocking -> runBlocking { restoreCache(config.name) }
+                SnapshotRestore.Blocking -> runBlockingObserved(scope.coroutineContext) {
+                    restoreCache(config.name)
+                }
                 SnapshotRestore.Background,
                 SnapshotRestore.BackgroundWithOnDemandChunks,
                 -> scope.launchSafely { restoreCache(config.name) }
@@ -84,79 +87,33 @@ internal class CacheSnapshotCoordinator(
         if (entryName !is StoreEntryName.Layered) return
 
         val chunkId = chunkId(entryName.key, entryName.entry, snapshot.chunkHashLength)
-        val started = if (telemetryRuntime.enabled) System.nanoTime() else 0L
-        try {
-            val restored = restoreChunk(cacheName, chunkId)
-            telemetryRuntime.maintenanceResult(
-                cacheName,
-                CacheStorageKind.HashMap,
-                CacheMaintenanceOperation.SnapshotRestore,
-                if (restored) CacheMaintenanceResult.Success else CacheMaintenanceResult.Skipped,
-                started,
-            )
-        } catch (t: Throwable) {
-            telemetryRuntime.maintenanceResult(
-                cacheName,
-                CacheStorageKind.HashMap,
-                CacheMaintenanceOperation.SnapshotRestore,
-                CacheMaintenanceResult.Failed,
-                started,
-            )
-            throw t
+        val parent = currentObserver()
+        if (!parent.enabled) {
+            restoreChunk(cacheName, chunkId)
+            return
         }
+        val step = CacheStep.Maintenance(cacheName, CacheStorageKind.HashMap, CacheMaintenanceOperation.SnapshotRestore)
+        parent.span<Boolean>(step) { restoreChunk(cacheName, chunkId) }
     }
 
     suspend fun restoreCache(cacheName: String): Boolean {
         val config = configs[cacheName] ?: return false
         if (config.snapshot == null) return false
 
-        val started = if (telemetryRuntime.enabled) System.nanoTime() else 0L
-        return try {
-            restoreFromConfiguredSlots(config) { slot -> restoreCache(cacheName, slot) }.also { restored ->
-                telemetryRuntime.maintenanceResult(
-                    cacheName,
-                    CacheStorageKind.HashMap,
-                    CacheMaintenanceOperation.SnapshotRestore,
-                    if (restored) CacheMaintenanceResult.Success else CacheMaintenanceResult.Skipped,
-                    started,
-                )
-            }
-        } catch (t: Throwable) {
-            telemetryRuntime.maintenanceResult(
-                cacheName,
-                CacheStorageKind.HashMap,
-                CacheMaintenanceOperation.SnapshotRestore,
-                CacheMaintenanceResult.Failed,
-                started,
-            )
-            throw t
-        }
+        suspend fun restore() = restoreFromConfiguredSlots(config) { slot -> restoreCache(cacheName, slot) }
+        val parent = currentObserver()
+        if (!parent.enabled) return restore()
+        val step = CacheStep.Maintenance(cacheName, CacheStorageKind.HashMap, CacheMaintenanceOperation.SnapshotRestore)
+        return parent.span(step) { restore() }
     }
 
     suspend fun flush(cacheName: String): Boolean {
         val config = configs[cacheName] ?: return false
         val snapshot = config.snapshot ?: return false
-        val started = if (telemetryRuntime.enabled) System.nanoTime() else 0L
-        return try {
-            flush(cacheName, config, snapshot).also { flushed ->
-                telemetryRuntime.maintenanceResult(
-                    cacheName,
-                    CacheStorageKind.HashMap,
-                    CacheMaintenanceOperation.SnapshotFlush,
-                    if (flushed) CacheMaintenanceResult.Success else CacheMaintenanceResult.Skipped,
-                    started,
-                )
-            }
-        } catch (t: Throwable) {
-            telemetryRuntime.maintenanceResult(
-                cacheName,
-                CacheStorageKind.HashMap,
-                CacheMaintenanceOperation.SnapshotFlush,
-                CacheMaintenanceResult.Failed,
-                started,
-            )
-            throw t
-        }
+        val parent = currentObserver()
+        if (!parent.enabled) return flush(cacheName, config, snapshot)
+        val step = CacheStep.Maintenance(cacheName, CacheStorageKind.HashMap, CacheMaintenanceOperation.SnapshotFlush)
+        return parent.span(step) { flush(cacheName, config, snapshot) }
     }
 
     private suspend fun flush(

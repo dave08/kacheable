@@ -1,11 +1,7 @@
 package com.github.dave08
 
-import com.github.dave08.kacheable.CacheLoadRole
 import com.github.dave08.kacheable.CacheMissPolicy
-import com.github.dave08.kacheable.CacheObservation
-import com.github.dave08.kacheable.CacheOperation
 import com.github.dave08.kacheable.CacheResilienceConfig
-import com.github.dave08.kacheable.CacheTelemetry
 import com.github.dave08.kacheable.CacheWaitReason
 import com.github.dave08.kacheable.Kacheable
 import com.github.dave08.kacheable.LoadConcurrencyConfig
@@ -21,7 +17,6 @@ import de.infix.testBalloon.framework.core.testSuite
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -41,8 +36,13 @@ val CacheManyAdmissionSpec by testSuite {
 
 private suspend fun verifyForegroundClaimsBeforeQueuedBatch(caller: ForegroundCaller) {
     withTimeout(5.seconds) {
-        coroutineScope {
-            val suffix = caller.name.lowercase()
+        val suffix = caller.name.lowercase()
+        val targetName = "many-admission-target-$suffix"
+        val targetQueued = CompletableDeferred<Unit>()
+        val telemetry = onWaitStarted(CacheWaitReason.ConcurrencyLimit) { name ->
+            if (name == targetName) targetQueued.complete(Unit)
+        }
+        withTestSpan(telemetry) {
             val group = loadConcurrencyGroup(
                 "many-admission-$suffix",
                 LoadConcurrencyConfig(
@@ -56,7 +56,6 @@ private suspend fun verifyForegroundClaimsBeforeQueuedBatch(caller: ForegroundCa
                 exact(manyAdmissionId),
                 loadConcurrency = group,
             )
-            val targetName = "many-admission-target-$suffix"
             val target = cacheKey(
                 targetName,
                 returns<String>(),
@@ -64,14 +63,12 @@ private suspend fun verifyForegroundClaimsBeforeQueuedBatch(caller: ForegroundCa
                 loadConcurrency = group,
             )
             val blockerStarted = CompletableDeferred<Unit>()
-            val targetQueued = CompletableDeferred<Unit>()
             val foregroundStarted = CompletableDeferred<Unit>()
             val releaseBlocker = CompletableDeferred<Unit>()
             val cache = Kacheable(
                 store = InMemoryKacheableStore(),
                 defaultResilience = CacheResilienceConfig(singleFlight = SingleFlightMode.Local),
                 backgroundScope = this,
-                telemetry = ManyAdmissionTelemetry(targetName, targetQueued),
             )
 
             try {
@@ -130,21 +127,4 @@ private suspend fun verifyForegroundClaimsBeforeQueuedBatch(caller: ForegroundCa
 private enum class ForegroundCaller {
     Scalar,
     Batch,
-}
-
-private class ManyAdmissionTelemetry(
-    private val targetCacheName: String,
-    private val queued: CompletableDeferred<Unit>,
-) : CacheTelemetry {
-    override fun begin(operation: CacheOperation): CacheObservation =
-        object : CacheObservation {
-            override fun loadWaitStarted(reason: CacheWaitReason, role: CacheLoadRole) {
-                if (
-                    operation.cacheName == targetCacheName &&
-                    reason == CacheWaitReason.ConcurrencyLimit
-                ) {
-                    queued.complete(Unit)
-                }
-            }
-        }
 }

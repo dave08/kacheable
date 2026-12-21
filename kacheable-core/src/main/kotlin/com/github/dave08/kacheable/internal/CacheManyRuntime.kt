@@ -1,14 +1,33 @@
 package com.github.dave08.kacheable.internal
 
-import com.github.dave08.kacheable.*
+import com.github.dave08.kacheable.CacheConfig
+import com.github.dave08.kacheable.CacheEntry
+import com.github.dave08.kacheable.CacheExecution
+import com.github.dave08.kacheable.CacheLoadContext
 import com.github.dave08.kacheable.CacheLoadTimeoutException
+import com.github.dave08.kacheable.CacheLoadTrigger
+import com.github.dave08.kacheable.CacheManyRef
+import com.github.dave08.kacheable.CacheMissPolicy
+import com.github.dave08.kacheable.CacheNamingStrategy
+import com.github.dave08.kacheable.CacheOutcome
+import com.github.dave08.kacheable.CacheReadAttempt
+import com.github.dave08.kacheable.CacheRefreshPolicy
+import com.github.dave08.kacheable.LoadIncomplete
+import com.github.dave08.kacheable.KeyPart
+import com.github.dave08.kacheable.Observer
+import com.github.dave08.kacheable.UnresolvedCacheKeyException
 import com.github.dave08.kacheable.internal.snapshot.CacheSnapshotCoordinator
 import com.github.dave08.kacheable.internal.storage.CachedValue
 import com.github.dave08.kacheable.internal.storage.SelectedEntryStorage
 import com.github.dave08.kacheable.internal.storage.hash.PartitionLoaderAdmission
+import com.github.dave08.kacheable.internal.storage.launchBackgroundLoad
 import com.github.dave08.kacheable.store.KacheableStore
-import kotlinx.coroutines.*
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /** Groups loader work; per-entry representation and publication live in the storage adapter. */
 internal class CacheManyRuntime(
@@ -16,7 +35,6 @@ internal class CacheManyRuntime(
     private val configs: Map<String, CacheConfig>,
     private val naming: CacheNamingStrategy,
     private val coordinator: CacheLoadCoordinator,
-    private val telemetry: CacheTelemetryRuntime,
     private val snapshots: CacheSnapshotCoordinator?,
     private val backgroundScope: () -> CoroutineScope,
     private val loaderAdmission: PartitionLoaderAdmission? = null,
@@ -33,15 +51,16 @@ internal class CacheManyRuntime(
         val firstEntry = ref.entry(requested.first())
         val first = firstEntry.entryRef
         val config = configs[first.name]
-        return telemetry.observe(first.name, first.storage.toTelemetryKind(), first.loadConcurrency) { observation ->
-            val storage = SelectedEntryStorage(requested, firstEntry, ref.entry, store, naming, config, observation)
+
+        suspend fun execute(observation: Observer): Map<K, V> {
+            val storage = SelectedEntryStorage(requested, firstEntry, ref.entry, store, naming, config)
             val representatives = requested.associateByFirst(storage::identity)
             val keys = representatives.values.toList()
-            val initial = storage.read(keys, CacheReadAttempt.Hot).toMutableMap()
+            val initial = storage.read(keys, CacheReadAttempt.Hot, observation).toMutableMap()
             val unrestored = keys.filterNot(initial::containsKey)
             if (snapshots != null && unrestored.isNotEmpty()) {
                 unrestored.forEach { snapshots.restoreEntry(first.name, storage.address(it)) }
-                initial.putAll(storage.read(unrestored, CacheReadAttempt.AfterSnapshot))
+                initial.putAll(storage.read(unrestored, CacheReadAttempt.AfterSnapshot, observation))
             }
             val missing = keys.filterNot(initial::containsKey)
             val stale = if (refreshPolicy is CacheRefreshPolicy.RefreshIf)
@@ -53,6 +72,7 @@ internal class CacheManyRuntime(
                 selected: List<K>,
                 trigger: CacheLoadTrigger,
                 execution: CacheExecution,
+                observation: Observer,
             ): BatchRunResult<K, V> {
                 if (selected.isEmpty()) return BatchRunResult(emptyMap(), null)
                 val byIdentity = selected.associateBy(storage::identity)
@@ -74,7 +94,7 @@ internal class CacheManyRuntime(
                         onEntryResolved = { identity, value -> completed[byIdentity.getValue(identity)] = value },
                         onEntryFailure = { identity, error -> entryFailures[byIdentity.getValue(identity)] = error },
                         readCached = { identities ->
-                            val current = storage.read(identities.map(byIdentity::getValue), CacheReadAttempt.SingleFlightRecheck)
+                            val current = storage.read(identities.map(byIdentity::getValue), CacheReadAttempt.SingleFlightRecheck, observation)
                             latest.putAll(current)
                             current.filterValues { cached -> trigger != CacheLoadTrigger.Refresh ||
                                 refreshPolicy !is CacheRefreshPolicy.RefreshIf || !refreshPolicy.isStale(cached.value)
@@ -83,32 +103,25 @@ internal class CacheManyRuntime(
                         loadAndSave = { identities, effectiveExecution ->
                             val requested = identities.map(byIdentity::getValue)
                             val context = SelectedLoadContext(ref.keyPart) { siblingKeys ->
-                                storage.read(siblingKeys, CacheReadAttempt.PartitionContext)
+                                storage.read(siblingKeys, CacheReadAttempt.PartitionContext, observation)
                             }
-                            val started = observation.startTimer()
-                            observation.loaderStarted(trigger, effectiveExecution)
-                            val values = try {
-                                var returned: Map<K, V>? = null
-                                if (loaderAdmission == null) returned = block(requested, context)
-                                else loaderAdmission.run(first.name, first.loadConcurrency, observation) {
-                                    returned = block(requested, context)
-                                }
+                            suspend fun loadBatch(): Map<K, V> = observation.span(loaderStart(trigger, effectiveExecution)) { step ->
+                                val returned = block(requested, context)
                                 currentCoroutineContext().ensureActive()
-                                val loadedValues = checkNotNull(returned).toMap()
-                                require(loadedValues.keys.all { it in requested }) { "Batch loader returned an unrequested key." }
-                                observation.loaderCompleted(trigger, effectiveExecution,
-                                    if (requested.all(loadedValues::containsKey)) CacheLoadResult.Success else CacheLoadResult.Failure, started)
-                                loadedValues
-                            } catch (error: Throwable) {
-                                observation.loaderCompleted(trigger, effectiveExecution, when (error) {
-                                    is TimeoutCancellationException, is CacheLoadTimeoutException -> CacheLoadResult.Timeout
-                                    is CancellationException -> CacheLoadResult.Cancelled
-                                    else -> CacheLoadResult.Failure
-                                }, started)
-                                throw error
+                                returned.toMap().also { loaded ->
+                                    require(loaded.keys.all { it in requested }) { "Batch loader returned an unrequested key." }
+                                    if (!requested.all(loaded::containsKey)) step.event(LoadIncomplete)
+                                }
+                            }
+                            val values = try {
+                                if (loaderAdmission == null) loadBatch() else {
+                                    lateinit var loaded: Map<K, V>
+                                    loaderAdmission.run(first.name, first.loadConcurrency, observation) { loaded = loadBatch() }
+                                    loaded
+                                }
                             } finally { context.close() }
                             currentCoroutineContext().ensureActive()
-                            storage.publish(values, storeResultIf)
+                            storage.publish(values, storeResultIf, observation)
                             values.forEach { (key, value) -> completed[key] = CachedValue(value) }
                             values.mapKeys { (key, _) -> storage.identity(key) }.mapValues { CachedValue(it.value) }
                         },
@@ -139,7 +152,7 @@ internal class CacheManyRuntime(
                     }
                 }
                 if (recoveryKeys.isNotEmpty()) {
-                    val recovered = storage.read(recoveryKeys, CacheReadAttempt.SingleFlightRecheck)
+                    val recovered = storage.read(recoveryKeys, CacheReadAttempt.SingleFlightRecheck, observation)
                     latest.putAll(recovered)
                     val accepted = recovered.filterKeys { allowsStale(failureFor(it)) }
                     completed.putAll(accepted)
@@ -158,53 +171,56 @@ internal class CacheManyRuntime(
                 }
                 selected.filterNot(completed::containsKey).firstNotNullOfOrNull(::failureFor)?.let { throw it }
                 val outcome = when {
-                    usedFallback -> CacheOperationResult.FailureFallback
-                    usedStale -> CacheOperationResult.Stale
-                    trigger == CacheLoadTrigger.Refresh -> CacheOperationResult.Refreshed
-                    else -> CacheOperationResult.Loaded
+                    usedFallback -> CacheOutcome.FailureFallback
+                    usedStale -> CacheOutcome.Stale
+                    trigger == CacheLoadTrigger.Refresh -> CacheOutcome.Refreshed
+                    else -> CacheOutcome.Loaded
                 }
                 return BatchRunResult(completed, outcome)
             }
 
             fun background(selected: List<K>, trigger: CacheLoadTrigger) {
                 if (selected.isEmpty()) return
-                backgroundScope().launch(ObservationContext(observation)) {
-                    try { runLoad(selected, trigger, CacheExecution.Background) }
-                    catch (_: TimeoutCancellationException) { }
-                    catch (cancelled: CancellationException) { throw cancelled }
-                    catch (_: Throwable) { /* Loader/storage failures were observed; foreground values remain usable. */ }
+                backgroundScope().launchBackgroundLoad {
+                    observation.span(trigger.backgroundStep) { child ->
+                        runLoad(selected, trigger, CacheExecution.Background, child)
+                    }
                 }
             }
 
-            var foregroundOutcome: CacheOperationResult? = null
+            var foregroundOutcome: CacheOutcome? = null
             if (missPolicy is CacheMissPolicy.LoadInBackground) {
                 missing.forEach { result[it] = CachedValue(missPolicy.fallback()) }
                 background(missing, CacheLoadTrigger.Miss)
             } else {
-                val loaded = runLoad(missing, CacheLoadTrigger.Miss, CacheExecution.Foreground)
+                val loaded = runLoad(missing, CacheLoadTrigger.Miss, CacheExecution.Foreground, observation)
                 result.putAll(loaded.values)
                 foregroundOutcome = foregroundOutcome.combine(loaded.outcome)
             }
             if (refreshPolicy is CacheRefreshPolicy.RefreshIf && refreshPolicy.inBackground)
                 background(stale, CacheLoadTrigger.Refresh)
             else {
-                val refreshed = runLoad(stale, CacheLoadTrigger.Refresh, CacheExecution.Foreground)
+                val refreshed = runLoad(stale, CacheLoadTrigger.Refresh, CacheExecution.Foreground, observation)
                 result.putAll(refreshed.values)
                 foregroundOutcome = foregroundOutcome.combine(refreshed.outcome)
             }
 
-            observation.complete(when {
-                keys.any { !result.containsKey(it) } -> CacheOperationResult.Failed
-                missPolicy is CacheMissPolicy.LoadInBackground && missing.isNotEmpty() -> CacheOperationResult.BackgroundFallback
+            observation.event(when {
+                keys.any { !result.containsKey(it) } -> CacheOutcome.Failed
+                missPolicy is CacheMissPolicy.LoadInBackground && missing.isNotEmpty() -> CacheOutcome.BackgroundFallback
                 refreshPolicy is CacheRefreshPolicy.RefreshIf && refreshPolicy.inBackground && stale.isNotEmpty() ->
-                    CacheOperationResult.Stale
+                    CacheOutcome.Stale
                 foregroundOutcome != null -> foregroundOutcome
-                else -> CacheOperationResult.CachedValue
+                else -> CacheOutcome.CachedValue
             })
-            buildMap {
+            return buildMap {
                 ref.keys.forEach { key -> result[representatives.getValue(storage.identity(key))]?.let { put(key, it.value) } }
             }
         }
+
+        val observer = currentObserver()
+        if (!observer.enabled) return execute(observer)
+        return observer.span(first.operationStart) { execute(it) }
     }
 }
 
@@ -228,17 +244,17 @@ internal class SelectedLoadContext<K, V, P : KeyPart<K>>(
 
 private data class BatchRunResult<K, V>(
     val values: Map<K, CachedValue<V>>,
-    val outcome: CacheOperationResult?,
+    val outcome: CacheOutcome?,
 )
 
-private fun CacheOperationResult?.combine(other: CacheOperationResult?): CacheOperationResult? {
+private fun CacheOutcome?.combine(other: CacheOutcome?): CacheOutcome? {
     if (this == null) return other
     if (other == null) return this
-    fun CacheOperationResult.priority(): Int = when (this) {
-        CacheOperationResult.FailureFallback -> 4
-        CacheOperationResult.Stale -> 3
-        CacheOperationResult.Refreshed -> 2
-        CacheOperationResult.Loaded -> 1
+    fun CacheOutcome.priority(): Int = when (this) {
+        CacheOutcome.FailureFallback -> 4
+        CacheOutcome.Stale -> 3
+        CacheOutcome.Refreshed -> 2
+        CacheOutcome.Loaded -> 1
         else -> 0
     }
     return if (priority() >= other.priority()) this else other

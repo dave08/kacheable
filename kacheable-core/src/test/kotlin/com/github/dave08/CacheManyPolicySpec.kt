@@ -3,11 +3,9 @@ package com.github.dave08
 import com.github.dave08.kacheable.CacheConfig
 import com.github.dave08.kacheable.CacheLoadContext
 import com.github.dave08.kacheable.CacheMissPolicy
-import com.github.dave08.kacheable.CacheOperationResult
+import com.github.dave08.kacheable.CacheOutcome
 import com.github.dave08.kacheable.CacheRefreshPolicy
 import com.github.dave08.kacheable.CacheResilienceConfig
-import com.github.dave08.kacheable.CacheDiagnosticStage
-import com.github.dave08.kacheable.InMemoryCacheTelemetry
 import com.github.dave08.kacheable.Kacheable
 import com.github.dave08.kacheable.KeyPart
 import com.github.dave08.kacheable.SingleFlightMode
@@ -30,7 +28,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.joinAll
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -46,7 +43,7 @@ val CacheManyPolicySpec by testSuite {
             }
 
             assertEquals(mapOf(1 to "newer"), result)
-            assertEquals(CacheOperationResult.Refreshed, telemetry.completedResult())
+            assertEquals(CacheOutcome.Refreshed, telemetry.completedResult())
         }
 
         test("failed batch refresh falls back to the latest value from its coordination recheck") {
@@ -57,14 +54,14 @@ val CacheManyPolicySpec by testSuite {
             }
 
             assertEquals(mapOf(1 to "newer"), result)
-            assertEquals(CacheOperationResult.Stale, telemetry.completedResult())
+            assertEquals(CacheOutcome.Stale, telemetry.completedResult())
         }
     }
 
     test("batch staleOnFailure recheck preserves a concurrently published null") {
         val name = "many-failure-null-policy"
         val store = InMemoryKacheableStore()
-        val telemetry = InMemoryCacheTelemetry(recentEventCapacity = 20)
+        val telemetry = CacheRecorder()
         val cache = Kacheable(
             store,
             configs = mapOf(name to CacheConfig(
@@ -72,77 +69,83 @@ val CacheManyPolicySpec by testSuite {
                 nullPlaceholder = "<null>",
                 resilience = CacheResilienceConfig(staleOnFailure = true),
             )),
-            telemetry = telemetry,
         )
         val values = cacheKey(name, returns<String?>(), exact(keyPart<Int>("id")))
 
-        val result = cache.cache(values.many(1)) { _, _ ->
-            store.map["$name:1"] = "<null>"
-            error("loader failed after another writer published null")
+        val result = withTestSpan(telemetry) {
+            cache.cache(values.many(1)) { _, _ ->
+                store.map["$name:1"] = "<null>"
+                error("loader failed after another writer published null")
+            }
         }
 
         assertEquals(mapOf(1 to null), result)
-        assertEquals(CacheOperationResult.Stale, telemetry.completedResult())
+        assertEquals(CacheOutcome.Stale, telemetry.completedResult())
     }
 
     test("batch staleOnTimeout recheck preserves a concurrently published value") {
         val name = "many-timeout-value-policy"
         val store = InMemoryKacheableStore()
-        val telemetry = InMemoryCacheTelemetry(recentEventCapacity = 20)
+        val telemetry = CacheRecorder()
         val cache = Kacheable(
             store,
             configs = mapOf(name to CacheConfig(
                 name,
                 resilience = CacheResilienceConfig(staleOnTimeout = true),
             )),
-            telemetry = telemetry,
         )
         val values = cacheKey(name, returns<String>(), exact(keyPart<Int>("id")))
 
-        val result = cache.cache(values.many(1)) { _, _ ->
-            store.map["$name:1"] = "\"winner\""
-            throw CacheLoadTimeoutException("loader timed out after another writer published")
+        val result = withTestSpan(telemetry) {
+            cache.cache(values.many(1)) { _, _ ->
+                store.map["$name:1"] = "\"winner\""
+                throw CacheLoadTimeoutException("loader timed out after another writer published")
+            }
         }
 
         assertEquals(mapOf(1 to "winner"), result)
-        assertEquals(CacheOperationResult.Stale, telemetry.completedResult())
+        assertEquals(CacheOutcome.Stale, telemetry.completedResult())
     }
 
     test("failed batch refresh recheck returns a value published during the loader") {
         val name = "many-refresh-failure-policy"
         val store = InMemoryKacheableStore()
-        val telemetry = InMemoryCacheTelemetry(recentEventCapacity = 20)
+        val telemetry = CacheRecorder()
         store.map["$name:1"] = "\"old\""
-        val cache = Kacheable(store, telemetry = telemetry)
+        val cache = Kacheable(store)
         val values = cacheKey(name, returns<String>(), exact(keyPart<Int>("id")))
 
-        val result = cache.cache(
-            values.many(1),
-            missPolicy = CacheMissPolicy.load(),
-            refreshPolicy = CacheRefreshPolicy.refreshIf { true },
-        ) { _, _ ->
-            store.map["$name:1"] = "\"newer\""
-            error("refresh failed after another writer published")
+        val result = withTestSpan(telemetry) {
+            cache.cache(
+                values.many(1),
+                missPolicy = CacheMissPolicy.load(),
+                refreshPolicy = CacheRefreshPolicy.refreshIf { true },
+            ) { _, _ ->
+                store.map["$name:1"] = "\"newer\""
+                error("refresh failed after another writer published")
+            }
         }
 
         assertEquals(mapOf(1 to "newer"), result)
-        assertEquals(CacheOperationResult.Stale, telemetry.completedResult())
+        assertEquals(CacheOutcome.Stale, telemetry.completedResult())
     }
 
     test("batch miss failure fallback reports its caller-visible outcome") {
-        val telemetry = InMemoryCacheTelemetry(recentEventCapacity = 20)
-        val cache = Kacheable(InMemoryKacheableStore(), telemetry = telemetry)
+        val telemetry = CacheRecorder()
+        val cache = Kacheable(InMemoryKacheableStore())
         val values = cacheKey("many-failure-fallback-policy", returns<String>(), exact(keyPart<Int>("id")))
 
-        val result = cache.cache(
-            values.many(1),
-            missPolicy = CacheMissPolicy.load { "fallback" },
-        ) { _, _ ->
-            error("load failed")
+        val result = withTestSpan(telemetry) {
+            cache.cache(
+                values.many(1),
+                missPolicy = CacheMissPolicy.load { "fallback" },
+            ) { _, _ ->
+                error("load failed")
+            }
         }
 
         assertEquals(mapOf(1 to "fallback"), result)
-        assertEquals(CacheOperationResult.FailureFallback, telemetry.completedResult())
+        assertEquals(CacheOutcome.FailureFallback, telemetry.completedResult())
     }
 
     test("background batch miss returns unpersisted fallbacks and stores only loader results") {
@@ -243,7 +246,7 @@ private class ManyRefreshFixture {
     private val blockerStarted = CompletableDeferred<Unit>()
     private val releaseBlocker = CompletableDeferred<Unit>()
     private val cacheName = "many-refresh-policy"
-    val telemetry = InMemoryCacheTelemetry(recentEventCapacity = 20)
+    val telemetry = CacheRecorder()
     val values = cacheKey(cacheName, returns<String>(), exact(keyPart<Int>("id")))
     private val cache = Kacheable(
         store,
@@ -256,7 +259,6 @@ private class ManyRefreshFixture {
                 ),
             ),
         ),
-        telemetry = telemetry,
     )
 
     fun arrangeOldValue() = store.arrangeOldValue("$cacheName:1")
@@ -264,7 +266,7 @@ private class ManyRefreshFixture {
     suspend fun runRefresh(
         refreshPolicy: CacheRefreshPolicy<String>,
         loader: suspend (List<Int>) -> Map<Int, String>,
-    ): Map<Int, String> = coroutineScope {
+    ): Map<Int, String> = withTestSpan(telemetry) {
         val blocker = async(start = CoroutineStart.UNDISPATCHED) {
             cache.cache(values(99)) {
                 blockerStarted.complete(Unit)
@@ -290,10 +292,8 @@ private class ManyRefreshFixture {
     }
 }
 
-private fun InMemoryCacheTelemetry.completedResult(): CacheOperationResult =
-    recentEvents().mapNotNull { event ->
-        (event.stage as? CacheDiagnosticStage.Completed)?.result
-    }.last()
+private fun CacheRecorder.completedResult(): CacheOutcome =
+    checkNotNull(operations.last().outcome)
 
 private class RefreshingBatchStore(
     private val backingStore: InMemoryKacheableStore = InMemoryKacheableStore(),

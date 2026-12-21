@@ -158,7 +158,7 @@ cache.invalidate(artistSongCache.all())                       // 6
 - Per-cache expiry configuration
 - Opt-in loader resilience for cold-cache pressure
 - Durable snapshots for indexed/hash-style cache families
-- Dependency-free telemetry with bounded in-memory diagnostics
+- Optional Micrometer metrics and OpenTelemetry tracing
 - Typed load-concurrency groups with foreground-aware admission
 - Custom cache naming strategies
 
@@ -914,52 +914,30 @@ Retention modes:
 | `SnapshotRetention.LatestOnly` | Write and restore only the latest snapshot slot. |
 | `SnapshotRetention.LatestAndPrevious` | Rotate latest to previous on flush, and fall back to previous when latest is missing or corrupt. |
 
-## Local cache telemetry
+## Cache telemetry
 
-For tracing adapters and the new partition hooks, see [telemetry and tracing](docs/telemetry-and-tracing.md).
-The [ordinary-cache performance review](docs/performance-review.md) covers measured overhead
-with optional features disabled. The [release benchmark](benchmarks/acceptance/README.md)
-compares stored-cache latency and Redis command counts against an earlier release tag.
-
-Kacheable can report semantic cache behavior without depending on a metrics backend. The built-in
-in-memory implementation is intended for tests and local diagnostics:
+Core runs without telemetry by default. Install the optional `:kacheable-micrometer`
+and `:kacheable-opentelemetry` adapters independently or together. Share the cache
+and adapters across requests. Bind them at the boundary of a request or job.
 
 ```kotlin
-val telemetry = InMemoryCacheTelemetry(recentEventCapacity = 1_000)
+val metrics = MicrometerCacheTelemetry(registry)
+val telemetry = OpenTelemetryCacheTelemetry(decorate = metrics::wrap)
 
-val cache = Kacheable(
-    store = redisStore,
-    telemetry = telemetry,
-    correlationProvider = { currentTraceId() },
-)
-
-val snapshot = telemetry.snapshot()
-val events = telemetry.recentEvents()
-val slowest = telemetry.summary(sortBy = CacheSummarySort.TotalWait)
+// Inside a request with an active OpenTelemetry context
+withContext(Context.current().asContextElement() + telemetry.binding) {
+    cache(albumKey(id)) { albums.load(id) }
+}
 ```
 
-Snapshots separate physical reads, usable cached values, loader execution, concurrency and
-single-flight waits, writes, fallbacks, stale values, and caller-visible outcomes. Diagnostic events
-carry generated operation and parent-operation identifiers so nested cache calls can be
-reconstructed. Optional external correlation identifiers are diagnostic data and must never be
-used as metric tags.
+Use `metrics.binding` alone for metrics or `OpenTelemetryCacheTelemetry().binding`
+alone for tracing. For blocking calls, use `telemetry.blocking { … }` with the
+application's span current on the calling thread.
 
-Use `withCacheCorrelation(requestId) { ... }` to correlate sibling and nested cache calls in one
-coroutine request scope. A `CacheCorrelationProvider` remains useful when the host already exposes
-trace context through another mechanism. Ranked summaries can identify cache families with the
-largest cumulative waits or loader times, while activity snapshots expose current and peak
-foreground loaders, background loaders, and waiters.
-Summary rows report admission, local single-flight, and Redis single-flight wait totals separately,
-making capacity pressure distinguishable from same-key coordination.
-
-Event retention is disabled by default. When enabled, it is bounded and never records cache keys,
-arguments, payloads, returned values, or failures. Use `telemetry.snapshots(interval)` for a
-periodic `Flow`; callers that need a `StateFlow` can apply `stateIn` with an application-owned
-scope. `reset(resetIdentifiers = true)` is available for isolated local diagnostic sessions.
-
-The working tree also includes optional [Micrometer and OpenTelemetry adapters](docs/telemetry-and-tracing.md#optional-adapters)
-and `CacheTelemetry.combine(...)`. These additions are unreleased. They are independent of the
-storage backend. With the default `NoopCacheTelemetry`, Kacheable skips diagnostic events and timers.
+See [telemetry and tracing](docs/telemetry-and-tracing.md) for migration from
+0.3.0-alpha05, child spans, background jobs and the observer SPI. The
+[acceptance benchmark](benchmarks/acceptance/README.md#telemetry) exercises
+cache hits and misses for each configuration.
 
 ## Raw Escape Hatch
 

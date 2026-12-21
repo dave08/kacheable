@@ -22,6 +22,7 @@ class LoadOnlyEntryRef<R> internal constructor(
     internal val name: String,
     internal val loadConcurrency: LoadConcurrencyGroup?,
     internal val flightKey: LoadOnlyFlightKey? = null,
+    internal val start: CacheOperationDescriptor = CacheOperationDescriptor(name, CacheStorageKind.LoadOnly, loadConcurrency?.name),
 )
 
 internal data class LoadOnlyFlightKey(
@@ -130,6 +131,7 @@ private class LoadOnlyDeclaration<R>(
             unshared.name,
             unshared.loadConcurrency,
             LoadOnlyFlightKey(this, segments),
+            unshared.start,
         )
     }
 }

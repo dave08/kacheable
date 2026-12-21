@@ -1,9 +1,14 @@
 package com.github.dave08.kacheable.internal
 
 import com.github.dave08.kacheable.CacheResilienceConfig
-import com.github.dave08.kacheable.CacheResilienceStage
 import com.github.dave08.kacheable.CacheResilienceResult
+import com.github.dave08.kacheable.CacheResilienceStage
+import com.github.dave08.kacheable.Observer
 import com.github.dave08.kacheable.store.DistributedLoadLease
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -11,15 +16,11 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.time.Duration
-import kotlin.time.TimeSource
-import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.Duration.Companion.seconds
 
 /** Budgets belong to one build attempt, never to a client that triggered detached background work. */
 internal class LoadAttempt(
     private val resilience: CacheResilienceConfig,
-    private val observation: OperationObservation,
+    private val observation: Observer,
 ) {
     var remainingWait: Duration = checkNotNull(resilience.coordinationTimeout)
         private set
@@ -98,9 +99,9 @@ internal class LoadAttempt(
                     for (lease in leases) lease.release()
                 }
             } catch (_: TimeoutCancellationException) {
-                observation.resilienceFailure(CacheResilienceStage.Cleanup, CacheResilienceResult.Timeout)
+                observation.event(resilienceFailure(CacheResilienceStage.Cleanup, CacheResilienceResult.Timeout))
             } catch (_: Exception) {
-                observation.resilienceFailure(CacheResilienceStage.Cleanup, CacheResilienceResult.Failure)
+                observation.event(resilienceFailure(CacheResilienceStage.Cleanup, CacheResilienceResult.Failure))
             } finally {
                 cleanupRemaining = (cleanupRemaining - started.elapsedNow()).coerceAtLeast(Duration.ZERO)
             }
@@ -126,7 +127,7 @@ internal class LoadAttempt(
     }
 
     private fun expired(stage: CacheResilienceStage): Nothing {
-        observation.resilienceFailure(stage, CacheResilienceResult.Timeout)
+        observation.event(resilienceFailure(stage, CacheResilienceResult.Timeout))
         throw CacheLoadTimeoutException("Cache ${stage.name.lowercase()} budget exhausted.")
     }
 

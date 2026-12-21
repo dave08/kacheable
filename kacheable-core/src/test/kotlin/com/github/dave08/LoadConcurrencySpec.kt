@@ -1,17 +1,12 @@
 package com.github.dave08
 
 import com.github.dave08.kacheable.CacheConfig
-import com.github.dave08.kacheable.CacheDiagnosticStage
+import com.github.dave08.kacheable.CacheStep
 import com.github.dave08.kacheable.CacheLoadRejectedException
-import com.github.dave08.kacheable.CacheLoadRole
 import com.github.dave08.kacheable.CacheMissPolicy
-import com.github.dave08.kacheable.CacheObservation
-import com.github.dave08.kacheable.CacheOperation
-import com.github.dave08.kacheable.CacheTelemetry
 import com.github.dave08.kacheable.CacheWaitReason
 import com.github.dave08.kacheable.CacheResilienceConfig
 import com.github.dave08.kacheable.Kacheable
-import com.github.dave08.kacheable.InMemoryCacheTelemetry
 import com.github.dave08.kacheable.LoadConcurrencyConfig
 import com.github.dave08.kacheable.LoadConcurrencySettings
 import com.github.dave08.kacheable.blocking.BlockingKacheable
@@ -350,17 +345,17 @@ val LoadConcurrencySpec by testSuite {
                 val foregroundQueued = CompletableDeferred<Unit>()
                 val releaseFirst = CompletableDeferred<Unit>()
                 val releaseForeground = CompletableDeferred<Unit>()
-                val telemetry = AdmissionSignalTelemetry(
-                    mapOf(
-                        "priority-background-second" to secondQueued,
-                        "priority-foreground" to foregroundQueued,
-                    ),
-                )
+                val telemetry = onWaitStarted(CacheWaitReason.ConcurrencyLimit) { name ->
+                    when (name) {
+                        "priority-background-second" -> secondQueued.complete(Unit)
+                        "priority-foreground" -> foregroundQueued.complete(Unit)
+                        else -> Unit
+                    }
+                }
 
-                coroutineScope {
+                withTestSpan(telemetry) {
                     val cache = Kacheable(
                         InMemoryKacheableStore(),
-                        telemetry = telemetry,
                         backgroundScope = this,
                     )
                     cache.cache(
@@ -431,12 +426,15 @@ val LoadConcurrencySpec by testSuite {
                 val releaseBlocker = CompletableDeferred<Unit>()
                 val backgroundCompleted = CompletableDeferred<Unit>()
                 val allQueued = CompletableDeferred<Unit>()
+                val waiters = AtomicInteger()
                 val executionOrder = mutableListOf<String>()
 
-                coroutineScope {
+                val telemetry = onWaitStarted(CacheWaitReason.ConcurrencyLimit) {
+                    if (waiters.incrementAndGet() == 10) allQueued.complete(Unit)
+                }
+                withTestSpan(telemetry) {
                     val cache = Kacheable(
                         InMemoryKacheableStore(),
-                        telemetry = AdmissionCountTelemetry(expectedWaiters = 10, allQueued),
                         backgroundScope = this,
                     )
                     val active = async(start = CoroutineStart.UNDISPATCHED) {
@@ -576,14 +574,14 @@ val LoadConcurrencySpec by testSuite {
                 val cancelledQueued = CompletableDeferred<Unit>()
                 val followingStarted = CompletableDeferred<Unit>()
                 val releaseLeading = CompletableDeferred<Unit>()
+                val telemetry = onWaitStarted(CacheWaitReason.ConcurrencyLimit) { name ->
+                    if (name == "cancelled-queue-waiter") cancelledQueued.complete(Unit)
+                }
                 val cache = Kacheable(
                     InMemoryKacheableStore(),
-                    telemetry = AdmissionSignalTelemetry(
-                        mapOf("cancelled-queue-waiter" to cancelledQueued),
-                    ),
                 )
 
-                coroutineScope {
+                withTestSpan(telemetry) {
                     val leadingLoad = async(start = CoroutineStart.UNDISPATCHED) {
                         cache.cache(leading(1)) {
                             leadingStarted.complete(Unit)
@@ -616,17 +614,17 @@ val LoadConcurrencySpec by testSuite {
         }
 
         test("telemetry diagnostics include the typed load concurrency group") {
-            val telemetry = InMemoryCacheTelemetry(recentEventCapacity = 20)
-            val cache = Kacheable(InMemoryKacheableStore(), telemetry = telemetry)
+            val telemetry = CacheRecorder()
+            val cache = Kacheable(InMemoryKacheableStore())
 
-            cache.cache(first(1)) { "first" }
+            withTestSpan(telemetry) { cache.cache(first(1)) { "first" } }
 
             assertEquals(
                 setOf(database.name),
-                telemetry.recentEvents().mapNotNull { it.context.loadConcurrencyGroup }.toSet(),
+                telemetry.operations.mapNotNull { it.operation?.loadConcurrencyGroup }.toSet(),
             )
             assertTrue(
-                telemetry.recentEvents().none { it.stage is CacheDiagnosticStage.LoadWaitStarted },
+                telemetry.spans.none { it.descriptor is CacheStep.Wait },
                 "An uncontended permit must not be reported as a queued waiter",
             )
         }
@@ -672,26 +670,29 @@ val LoadConcurrencySpec by testSuite {
             val firstLoaderStarted = CountDownLatch(1)
             val secondLoaderStarted = CountDownLatch(1)
             val releaseFirst = CountDownLatch(1)
-            val telemetry = WaitingTelemetry(waitsStarted)
+            val telemetry = onWaitStarted { waitsStarted.countDown() }
             val cache = BlockingKacheable(
                 InMemoryBlockingKacheableStore(),
-                telemetry = telemetry,
             )
             val executor = Executors.newFixedThreadPool(2)
 
             try {
                 val firstResult = executor.submit<String> {
-                    cache(first(1)) {
-                        firstLoaderStarted.countDown()
-                        releaseFirst.await()
-                        "first"
+                    withBlockingTestSpan(telemetry) {
+                        cache(first(1)) {
+                            firstLoaderStarted.countDown()
+                            releaseFirst.await()
+                            "first"
+                        }
                     }
                 }
                 assertTrue(firstLoaderStarted.await(5, TimeUnit.SECONDS))
                 val secondResult = executor.submit<String> {
-                    cache(second(1)) {
-                        secondLoaderStarted.countDown()
-                        "second"
+                    withBlockingTestSpan(telemetry) {
+                        cache(second(1)) {
+                            secondLoaderStarted.countDown()
+                            "second"
+                        }
                     }
                 }
 
@@ -706,47 +707,4 @@ val LoadConcurrencySpec by testSuite {
             }
         }
     }
-}
-
-private class WaitingTelemetry(
-    private val waitsStarted: CountDownLatch,
-) : CacheTelemetry {
-    override fun begin(operation: CacheOperation): CacheObservation =
-        object : CacheObservation {
-            override fun loadWaitStarted(reason: CacheWaitReason, role: CacheLoadRole) {
-                waitsStarted.countDown()
-            }
-        }
-}
-
-private class AdmissionSignalTelemetry(
-    private val signals: Map<String, CompletableDeferred<Unit>>,
-) : CacheTelemetry {
-    override fun begin(operation: CacheOperation): CacheObservation =
-        object : CacheObservation {
-            override fun loadWaitStarted(reason: CacheWaitReason, role: CacheLoadRole) {
-                if (reason == CacheWaitReason.ConcurrencyLimit) {
-                    signals[operation.cacheName]?.complete(Unit)
-                }
-            }
-        }
-}
-
-private class AdmissionCountTelemetry(
-    private val expectedWaiters: Int,
-    private val allQueued: CompletableDeferred<Unit>,
-) : CacheTelemetry {
-    private val waiters = AtomicInteger()
-
-    override fun begin(operation: CacheOperation): CacheObservation =
-        object : CacheObservation {
-            override fun loadWaitStarted(reason: CacheWaitReason, role: CacheLoadRole) {
-                if (
-                    reason == CacheWaitReason.ConcurrencyLimit &&
-                    waiters.incrementAndGet() == expectedWaiters
-                ) {
-                    allQueued.complete(Unit)
-                }
-            }
-        }
 }

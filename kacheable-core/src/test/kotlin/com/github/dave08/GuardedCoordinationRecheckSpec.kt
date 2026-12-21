@@ -10,7 +10,6 @@ import de.infix.testBalloon.framework.core.testSuite
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
 import kotlin.time.Duration
@@ -19,9 +18,12 @@ import kotlin.time.Duration.Companion.seconds
 val GuardedCoordinationRecheckSpec by testSuite {
     test("a guarded scalar queued for admission returns a concurrently published winner") {
         withTimeout(5.seconds) {
-            coroutineScope {
+            val queued = CompletableDeferred<Unit>()
+            val telemetry = onWaitStarted(CacheWaitReason.ConcurrencyLimit) { name ->
+                if (name == GUARDED_RECHECK_CACHE) queued.complete(Unit)
+            }
+            withTestSpan(telemetry) {
                 val store = LeaseTestStore()
-                val queued = CompletableDeferred<Unit>()
                 val releaseBlocker = CompletableDeferred<Unit>()
                 val blockerStarted = CompletableDeferred<Unit>()
                 val group = loadConcurrencyGroup(
@@ -37,7 +39,6 @@ val GuardedCoordinationRecheckSpec by testSuite {
                 )
                 val waitingCache = guardedCache(
                     store = store,
-                    telemetry = AdmissionQueuedTelemetry(queued),
                 )
                 val publishingCache = uncoordinatedGuardedCache(store.backing)
                 var waitingLoads = 0
@@ -133,11 +134,9 @@ private fun guardedPages(loadConcurrency: LoadConcurrencyGroup? = null) = cacheK
 
 private fun guardedCache(
     store: KacheableStore,
-    telemetry: CacheTelemetry = NoopCacheTelemetry,
 ) = Kacheable(
     store = store,
     configs = mapOf(GUARDED_RECHECK_CACHE to guardedRecheckConfig(SingleFlightMode.Redis)),
-    telemetry = telemetry,
 )
 
 private fun uncoordinatedGuardedCache(store: KacheableStore) = Kacheable(
@@ -153,21 +152,6 @@ private fun guardedRecheckConfig(singleFlight: SingleFlightMode) = CacheConfig(
     ),
     resilience = CacheResilienceConfig(singleFlight = singleFlight),
 )
-
-private class AdmissionQueuedTelemetry(
-    private val queued: CompletableDeferred<Unit>,
-) : CacheTelemetry {
-    override fun begin(operation: CacheOperation): CacheObservation = object : CacheObservation {
-        override fun loadWaitStarted(reason: CacheWaitReason, role: CacheLoadRole) {
-            if (
-                operation.cacheName == GUARDED_RECHECK_CACHE &&
-                reason == CacheWaitReason.ConcurrencyLimit
-            ) {
-                queued.complete(Unit)
-            }
-        }
-    }
-}
 
 private class LeaseTestStore(
     val backing: InMemoryKacheableStore = InMemoryKacheableStore(),

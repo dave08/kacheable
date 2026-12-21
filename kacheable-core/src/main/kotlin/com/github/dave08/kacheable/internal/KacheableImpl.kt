@@ -1,34 +1,31 @@
 @file:OptIn(kotlin.time.ExperimentalTime::class)
 
-
 package com.github.dave08.kacheable.internal
 
-import com.github.dave08.kacheable.CacheManyRef
-import com.github.dave08.kacheable.CacheLoadContext
 import com.github.dave08.kacheable.CacheConfig
-import com.github.dave08.kacheable.CacheCorrelationProvider
 import com.github.dave08.kacheable.CacheEntryPartRef
 import com.github.dave08.kacheable.CacheExecution
+import com.github.dave08.kacheable.CacheLoadContext
 import com.github.dave08.kacheable.CacheLoadTrigger
 import com.github.dave08.kacheable.CacheMaintenanceOperation
-import com.github.dave08.kacheable.CacheMaintenanceResult
+import com.github.dave08.kacheable.CacheManyRef
 import com.github.dave08.kacheable.CacheMissPolicy
 import com.github.dave08.kacheable.CacheNamingStrategy
-import com.github.dave08.kacheable.CacheOperationResult
+import com.github.dave08.kacheable.CacheOutcome
 import com.github.dave08.kacheable.CacheRefreshPolicy
 import com.github.dave08.kacheable.CacheResilienceConfig
 import com.github.dave08.kacheable.CacheReturn
 import com.github.dave08.kacheable.CacheSnapshotStore
+import com.github.dave08.kacheable.CacheStep
 import com.github.dave08.kacheable.CacheStorage
 import com.github.dave08.kacheable.CacheStorageKind
-import com.github.dave08.kacheable.CacheTelemetry
 import com.github.dave08.kacheable.EnumMemberCacheReturn
 import com.github.dave08.kacheable.Kacheable
 import com.github.dave08.kacheable.KeyPart
 import com.github.dave08.kacheable.LoadConcurrencySettings
 import com.github.dave08.kacheable.LoadOnlyEntryRef
 import com.github.dave08.kacheable.NoopCacheSnapshotStore
-import com.github.dave08.kacheable.NoopCacheTelemetry
+import com.github.dave08.kacheable.Observer
 import com.github.dave08.kacheable.PartitionCacheEntryRef
 import com.github.dave08.kacheable.SingleFlightMode
 import com.github.dave08.kacheable.StoredCacheAllRef
@@ -37,7 +34,6 @@ import com.github.dave08.kacheable.StoredCachePartRef
 import com.github.dave08.kacheable.internal.snapshot.CacheSnapshotCoordinator
 import com.github.dave08.kacheable.internal.storage.TypedStorage
 import com.github.dave08.kacheable.internal.storage.TypedStorages
-import com.github.dave08.kacheable.internal.storage.loadObserved
 import com.github.dave08.kacheable.internal.storage.hash.HashMapTypedStorage
 import com.github.dave08.kacheable.internal.storage.hash.PartitionCacheRoutes
 import com.github.dave08.kacheable.internal.storage.set.SetTypedStorage
@@ -52,6 +48,8 @@ import kotlin.time.Clock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
 
@@ -65,18 +63,15 @@ internal class KacheableImpl(
     snapshotStore: CacheSnapshotStore = NoopCacheSnapshotStore,
     backgroundScope: CoroutineScope? = null,
     snapshotClock: Clock = Clock.System,
-    telemetry: CacheTelemetry = NoopCacheTelemetry,
-    correlationProvider: CacheCorrelationProvider? = null,
 ) : Kacheable, PartitionCacheAccess {
     init {
         validateConfiguration(store, configs, defaultResilience)
     }
 
     private val backgroundScopeProvider = BackgroundScopeProvider(backgroundScope)
-    private val telemetryRuntime = CacheTelemetryRuntime(telemetry, correlationProvider)
 
     private val loadCoordinator = CacheLoadCoordinator(defaultResilience, loadConcurrency)
-    private val partitionRoutes = PartitionCacheRoutes.create(configs, { store }, namingStrategy, loadCoordinator, telemetryRuntime)
+    private val partitionRoutes = PartitionCacheRoutes.create(configs, { store }, namingStrategy, loadCoordinator)
 
     private val snapshotCoordinator = if (configs.values.any { it.snapshot != null }) {
         CacheSnapshotCoordinator(
@@ -86,7 +81,6 @@ internal class KacheableImpl(
             namingStrategy = namingStrategy,
             scope = backgroundScopeProvider.get(),
             clock = snapshotClock,
-            telemetryRuntime = telemetryRuntime,
         )
     } else {
         null
@@ -100,7 +94,6 @@ internal class KacheableImpl(
             loadCoordinator,
             snapshotCoordinator,
             backgroundScopeProvider::get,
-            telemetryRuntime,
         )
 
     init {
@@ -108,24 +101,32 @@ internal class KacheableImpl(
     }
 
     private val manyRuntime = CacheManyRuntime(
-        store, configs, namingStrategy, loadCoordinator, telemetryRuntime, snapshotCoordinator, backgroundScopeProvider::get,
+        store, configs, namingStrategy, loadCoordinator, snapshotCoordinator, backgroundScopeProvider::get,
     )
 
-    override suspend fun <R> invoke(ref: LoadOnlyEntryRef<R>, block: suspend () -> R): R =
-        telemetryRuntime.observe(ref.name, CacheStorageKind.LoadOnly, ref.loadConcurrency) { observation ->
+    override suspend fun <R> invoke(ref: LoadOnlyEntryRef<R>, block: suspend () -> R): R {
+        suspend fun execute(call: Observer): R =
             loadCoordinator.load(
                 cacheName = ref.name,
                 entryKey = "",
                 store = store,
                 config = configs[ref.name],
-                observation = observation,
+                observation = call,
                 loadConcurrencyGroup = ref.loadConcurrency,
                 execution = CacheExecution.Foreground,
                 readCached = { null },
-                loadAndSave = { execution -> loadObserved(observation, CacheLoadTrigger.Miss, execution, block) },
+                loadAndSave = { observation, execution ->
+                    observation.span(loaderStart(CacheLoadTrigger.Miss, execution)) {
+                        block().also { currentCoroutineContext().ensureActive() }
+                    }
+                },
                 loadOnly = ref,
-            ).also { observation.complete(CacheOperationResult.Loaded) }
-        }
+            ).also { call.event(CacheOutcome.Loaded) }
+
+        val observer = currentObserver()
+        if (!observer.enabled) return execute(observer)
+        return observer.span(ref.start) { execute(it) }
+    }
 
     override suspend fun <K, V, P : KeyPart<K>> invoke(
         ref: CacheManyRef<K, V, P>,
@@ -169,97 +170,82 @@ internal class KacheableImpl(
         block: suspend () -> R,
     ): R {
         keys.forEach { requireOrdinary(it.first) }
-        val started = if (telemetryRuntime.enabled) System.nanoTime() else 0L
-        return try {
-            storages.string.invalidate(*keys, block = block).also {
-                keys.map { it.first }.distinct().forEach { cacheName ->
-                    telemetryRuntime.maintenanceResult(
-                        cacheName,
-                        CacheStorageKind.String,
-                        CacheMaintenanceOperation.InvalidateEntry,
-                        CacheMaintenanceResult.Success,
-                        started,
-                    )
-                }
-            }
-        } catch (t: Throwable) {
-            keys.map { it.first }.distinct().forEach { cacheName ->
-                telemetryRuntime.maintenanceResult(
-                    cacheName,
-                    CacheStorageKind.String,
-                    CacheMaintenanceOperation.InvalidateEntry,
-                    CacheMaintenanceResult.Failed,
-                    started,
-                )
-            }
-            throw t
+        if (keys.isEmpty()) return block()
+        val parent = currentObserver()
+        if (!parent.enabled) {
+            storages.string.invalidate(keys)
+        } else {
+            val names = keys.mapTo(linkedSetOf()) { it.first }
+            val step = CacheStep.Maintenance(
+                names.first(),
+                CacheStorageKind.String,
+                CacheMaintenanceOperation.InvalidateEntry,
+                additionalNames = names.drop(1),
+            )
+            parent.span(step) { storages.string.invalidate(keys) }
         }
+        return block()
     }
 
     override suspend fun invalidate(entryRef: StoredCacheEntryRef<*>) {
-        telemetryRuntime.maintenance(
-            entryRef.name,
-            entryRef.storage.toTelemetryKind(),
-            CacheMaintenanceOperation.InvalidateEntry,
-        ) {
+        suspend fun delete() {
             @Suppress("UNCHECKED_CAST")
             (storages.any(entryRef.storage) as TypedStorage<CacheStorage>)
                 .invalidate(entryRef as StoredCacheEntryRef<CacheStorage>)
         }
+
+        val parent = currentObserver()
+        if (!parent.enabled) return delete()
+        parent.span(entryRef.invalidationStart) { delete() }
     }
 
     override suspend fun invalidate(partRef: CacheEntryPartRef) {
-        telemetryRuntime.maintenance(
-            partRef.name,
-            partRef.storage.toTelemetryKind(),
-            CacheMaintenanceOperation.InvalidatePart,
-        ) {
+        suspend fun delete() {
             partitionRoutes.invalidate(partRef) {
                 @Suppress("UNCHECKED_CAST")
                 (storages.any(partRef.storage) as TypedStorage<CacheStorage>)
                     .invalidate(partRef as StoredCachePartRef<CacheStorage>)
             }
         }
+
+        val parent = currentObserver()
+        if (!parent.enabled) return delete()
+        val step = CacheStep.Maintenance(partRef.name, partRef.storage.toTelemetryKind(), CacheMaintenanceOperation.InvalidatePart)
+        parent.span(step) { delete() }
     }
 
     override suspend fun invalidate(allRef: StoredCacheAllRef<*>) {
-        telemetryRuntime.maintenance(
-            allRef.name,
-            allRef.storage.toTelemetryKind(),
-            CacheMaintenanceOperation.InvalidateAll,
-        ) {
+        suspend fun delete() {
             partitionRoutes.invalidate(allRef) {
                 @Suppress("UNCHECKED_CAST")
                 (storages.any(allRef.storage) as TypedStorage<CacheStorage>)
                     .invalidate(allRef as StoredCacheAllRef<CacheStorage>)
             }
         }
+
+        val parent = currentObserver()
+        if (!parent.enabled) return delete()
+        val step = CacheStep.Maintenance(allRef.name, allRef.storage.toTelemetryKind(), CacheMaintenanceOperation.InvalidateAll)
+        parent.span(step) { delete() }
     }
 
     override suspend fun <E : Any> invalidate(
         entryRef: StoredCacheEntryRef<CacheStorage.Set>,
         returnView: EnumMemberCacheReturn<E>,
     ) {
-        telemetryRuntime.maintenance(
-            entryRef.name,
-            entryRef.storage.toTelemetryKind(),
-            CacheMaintenanceOperation.InvalidateEntry,
-        ) {
-            storages.set.invalidate(entryRef, returnView)
-        }
+        val parent = currentObserver()
+        if (!parent.enabled) return storages.set.invalidate(entryRef, returnView)
+        parent.span(entryRef.invalidationStart) { storages.set.invalidate(entryRef, returnView) }
     }
 
     override suspend fun <E : Any> invalidate(
         partRef: StoredCachePartRef<CacheStorage.Set>,
         returnView: EnumMemberCacheReturn<E>,
     ) {
-        telemetryRuntime.maintenance(
-            partRef.name,
-            partRef.storage.toTelemetryKind(),
-            CacheMaintenanceOperation.InvalidatePart,
-        ) {
-            storages.set.invalidate(partRef, returnView)
-        }
+        val parent = currentObserver()
+        if (!parent.enabled) return storages.set.invalidate(partRef, returnView)
+        val step = CacheStep.Maintenance(partRef.name, partRef.storage.toTelemetryKind(), CacheMaintenanceOperation.InvalidatePart)
+        parent.span(step) { storages.set.invalidate(partRef, returnView) }
     }
 
     override suspend fun <R> invoke(
@@ -289,14 +275,20 @@ internal class KacheableImpl(
     ): R {
         requireOrdinary(entryRef.name)
         @Suppress("UNCHECKED_CAST")
-        return (storages.any(entryRef.storage) as TypedStorage<S>).invoke(
+        val storage = storages.any(entryRef.storage) as TypedStorage<S>
+        suspend fun execute(observation: Observer): R = storage.invoke(
             entryRef = entryRef,
             returnView = returnView,
             missPolicy = missPolicy,
             refreshPolicy = refreshPolicy,
             storeResultIf = storeResultIf,
+            observation = observation,
             block = block,
         )
+
+        val observer = currentObserver()
+        if (!observer.enabled) return execute(observer)
+        return observer.span(entryRef.operationStart) { execute(it) }
     }
 
     override suspend fun <R> invoke(
@@ -324,7 +316,6 @@ internal class KacheableImpl(
             loadCoordinator: CacheLoadCoordinator,
             snapshotCoordinator: CacheSnapshotCoordinator?,
             backgroundScope: () -> CoroutineScope,
-            telemetryRuntime: CacheTelemetryRuntime,
         ): TypedStorages {
             return TypedStorages(
                 string = StringTypedStorage(
@@ -334,7 +325,6 @@ internal class KacheableImpl(
                     namingStrategy,
                     snapshotCoordinator,
                     backgroundScope,
-                    telemetryRuntime,
                 ),
                 hashMap = HashMapTypedStorage(
                     store,
@@ -343,7 +333,6 @@ internal class KacheableImpl(
                     namingStrategy,
                     snapshotCoordinator,
                     backgroundScope,
-                    telemetryRuntime,
                 ),
                 set = SetTypedStorage(
                     store,
@@ -351,7 +340,6 @@ internal class KacheableImpl(
                     loadCoordinator,
                     namingStrategy,
                     backgroundScope,
-                    telemetryRuntime,
                 ),
             )
         }

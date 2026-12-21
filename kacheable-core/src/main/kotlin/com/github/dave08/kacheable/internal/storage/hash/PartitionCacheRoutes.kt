@@ -2,17 +2,16 @@ package com.github.dave08.kacheable.internal.storage.hash
 
 import com.github.dave08.kacheable.CacheConfig
 import com.github.dave08.kacheable.CacheEntryPartRef
-import com.github.dave08.kacheable.CacheNamingStrategy
 import com.github.dave08.kacheable.CacheLoadContext
 import com.github.dave08.kacheable.CacheManyRef
+import com.github.dave08.kacheable.CacheNamingStrategy
 import com.github.dave08.kacheable.KeyPart
 import com.github.dave08.kacheable.PartitionCacheEntryRef
 import com.github.dave08.kacheable.StoredCacheAllRef
 import com.github.dave08.kacheable.internal.CacheLoadCoordinator
-import com.github.dave08.kacheable.internal.CacheTelemetryRuntime
+import com.github.dave08.kacheable.internal.runBlockingObserved
 import com.github.dave08.kacheable.store.KacheableStore
 import com.github.dave08.kacheable.store.VersionedHashOperations
-import kotlinx.coroutines.runBlocking
 
 /** Resolves configured hash behavior once; ordinary calls keep their existing storage path. */
 internal class PartitionCacheRoutes private constructor(
@@ -36,7 +35,7 @@ internal class PartitionCacheRoutes private constructor(
         ordinary: () -> V,
     ): V {
         val runtime = guarded[ref.entryRef.name] ?: return ordinary()
-        return runBlocking { runtime.load(ref, cacheIf, block = { block() }) }
+        return runBlockingObserved { runtime.load(ref, cacheIf, block = { block() }) }
     }
 
     suspend fun <K, V, P : KeyPart<K>> load(
@@ -66,7 +65,7 @@ internal class PartitionCacheRoutes private constructor(
 
     fun invalidateBlocking(ref: CacheEntryPartRef, ordinary: () -> Unit) {
         val runtime = guarded[ref.name] ?: return ordinary()
-        runBlocking { runtime.invalidate(ref) }
+        runBlockingObserved { runtime.invalidate(ref) }
     }
 
     suspend fun invalidate(ref: StoredCacheAllRef<*>, ordinary: suspend () -> Unit) {
@@ -76,7 +75,7 @@ internal class PartitionCacheRoutes private constructor(
 
     fun invalidateBlocking(ref: StoredCacheAllRef<*>, ordinary: () -> Unit) {
         val runtime = guarded[ref.name] ?: return ordinary()
-        runBlocking { runtime.invalidate(ref) }
+        runBlockingObserved { runtime.invalidate(ref) }
     }
 
     companion object {
@@ -85,7 +84,6 @@ internal class PartitionCacheRoutes private constructor(
             store: () -> KacheableStore,
             namingStrategy: CacheNamingStrategy,
             coordinator: CacheLoadCoordinator,
-            telemetry: CacheTelemetryRuntime,
             admission: PartitionLoaderAdmission? = null,
         ): PartitionCacheRoutes {
             val guardedConfigs = configs.filterValues { it.partition != null }
@@ -95,7 +93,7 @@ internal class PartitionCacheRoutes private constructor(
                 "Partition contexts require VersionedHashOperations."
             }
             return PartitionCacheRoutes(guardedConfigs.mapValues { (_, config) ->
-                PartitionCacheRuntime(cacheStore, config, backend, namingStrategy, coordinator, telemetry, admission)
+                PartitionCacheRuntime(cacheStore, config, backend, namingStrategy, coordinator, admission)
             })
         }
     }

@@ -1,48 +1,43 @@
 package com.github.dave08
 
-import com.github.dave08.kacheable.CacheDiagnosticStage
-import com.github.dave08.kacheable.CacheExecution
-import com.github.dave08.kacheable.CacheLoadResult
-import com.github.dave08.kacheable.CacheLoadRole
-import com.github.dave08.kacheable.CacheLoadTrigger
-import com.github.dave08.kacheable.CacheMissPolicy
+import com.github.dave08.kacheable.CacheEvent
 import com.github.dave08.kacheable.CacheMaintenanceOperation
-import com.github.dave08.kacheable.CacheMaintenanceResult
-import com.github.dave08.kacheable.CacheMaintenanceMetric
-import com.github.dave08.kacheable.CacheOperationResult
-import com.github.dave08.kacheable.CacheOperation
+import com.github.dave08.kacheable.CacheMissPolicy
+import com.github.dave08.kacheable.CacheOutcome
 import com.github.dave08.kacheable.CacheReadResult
 import com.github.dave08.kacheable.CacheResilienceConfig
-import com.github.dave08.kacheable.CacheTelemetry
-import com.github.dave08.kacheable.CacheTelemetrySnapshot
-import com.github.dave08.kacheable.CacheStorageKind
-import com.github.dave08.kacheable.CacheSummarySort
+import com.github.dave08.kacheable.CacheStep
+import com.github.dave08.kacheable.ObservationBinding
 import com.github.dave08.kacheable.CacheWaitReason
-import com.github.dave08.kacheable.InMemoryCacheTelemetry
 import com.github.dave08.kacheable.Kacheable
 import com.github.dave08.kacheable.SingleFlightMode
 import com.github.dave08.kacheable.blocking.invoke
 import com.github.dave08.kacheable.cache
 import com.github.dave08.kacheable.cacheKey
 import com.github.dave08.kacheable.exact
-import com.github.dave08.kacheable.keyPart
 import com.github.dave08.kacheable.invalidate
+import com.github.dave08.kacheable.keyPart
 import com.github.dave08.kacheable.returns
-import com.github.dave08.kacheable.snapshots
 import com.github.dave08.kacheable.store.InMemoryKacheableStore
 import com.github.dave08.kacheable.store.KacheableStore
-import com.github.dave08.kacheable.withCacheCorrelation
 import de.infix.testBalloon.framework.core.testSuite
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.first
-import kotlin.test.assertEquals
-import kotlin.test.assertNotNull
-import kotlin.test.assertTrue
-import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
+
+private suspend fun currentScope() =
+    currentCoroutineContext()[ObservationBinding]?.observer as? CacheRecorder.Scope
 
 private val telemetryBackgroundId = keyPart<Int>("id")
 private val telemetryBackgroundCache = cacheKey(
@@ -52,16 +47,15 @@ private val telemetryBackgroundCache = cacheKey(
 )
 
 private class CacheTelemetryFixture {
-    val telemetry = InMemoryCacheTelemetry(recentEventCapacity = 100)
+    val telemetry = CacheRecorder()
     val store = InMemoryKacheableStore()
-    val cache = Kacheable(store, telemetry = telemetry)
+    val cache = Kacheable(store)
 
     fun cacheWith(
         resilience: CacheResilienceConfig,
     ): Kacheable = Kacheable(
         store = InMemoryKacheableStore(),
         defaultResilience = resilience,
-        telemetry = telemetry,
     )
 }
 
@@ -69,17 +63,19 @@ val CacheTelemetrySpec by testSuite {
     testFixture {
         CacheTelemetryFixture()
     } asContextForEach {
-        test("in-memory telemetry distinguishes loaded values from usable cached values") {
+        test("the cache distinguishes loaded values from usable cached values") {
             var loads = 0
 
-            repeat(2) {
-                cache.cache("telemetry-value", 1) {
-                    loads++
-                    "value"
+            withTestSpan(telemetry) {
+                repeat(2) {
+                    assertEquals("value", cache.cache("telemetry-value", 1) {
+                        loads++
+                        "value"
+                    })
                 }
             }
 
-            telemetry.snapshot().assertOperationCounts(
+            telemetry.assertOperationCounts(
                 cacheName = "telemetry-value",
                 loaded = 1,
                 cached = 1,
@@ -87,48 +83,185 @@ val CacheTelemetrySpec by testSuite {
             assertEquals(1, loads)
         }
 
-        test("nested cache operations retain their parent operation identifier") {
-            val correlatedCache = Kacheable(
-                store,
-                telemetry = telemetry,
-                correlationProvider = { "home-request-42" },
-            )
-
-            correlatedCache.cache("outer-cache", 1) {
-                correlatedCache.cache("inner-cache", 1) { "inner" }
-                "outer"
+        test("scalar hit and nested loader run under the active cache operation") {
+            var observed: CacheRecorder.Scope? = null
+            var reads = 0
+            val instrumented = object : KacheableStore by store {
+                override suspend fun get(key: String): String? {
+                    reads++
+                    observed = currentScope()
+                    return store.get(key)
+                }
+            }
+            val subject = Kacheable(instrumented)
+            withTestSpan(telemetry) {
+                subject.cache("warm", 1) { "ready" }
+                reads = 0
+                observed = null
+                assertEquals("ready", subject.cache<String>("warm", 1) { error("expected a hit") })
+                assertEquals(1, reads)
+                assertTrue(checkNotNull(observed).parent === checkNotNull(currentScope()))
             }
 
-            val starts = telemetry.recentEvents().filter { it.stage == CacheDiagnosticStage.Started }
-            val outer = starts.single { it.context.cacheName == "outer-cache" }
-            val inner = starts.single { it.context.cacheName == "inner-cache" }
-            assertEquals(outer.context.operationId, inner.context.parentOperationId)
+            // Use real time for this dispatcher hop, outside TestBalloon's virtual clock.
+            kotlinx.coroutines.runBlocking {
+                withTestSpan(telemetry, "request") {
+                    subject.cache("outer", 1) {
+                        withContext(Dispatchers.Default) {
+                            yield()
+                            subject.cache("middle", 1) {
+                                yield()
+                                subject.cache<String>("warm", 1) { error("expected a nested hit") }
+                            }
+                        }
+                    }
+                    subject.cache<String>("warm", 1) { error("expected a sibling hit") }
+                }
+            }
+            val starts = telemetry.operations.filter { it.requestId == "request" }
+            assertEquals(listOf("outer", "middle", "warm", "warm"), starts.map { it.cacheName })
+            assertEquals(listOf(null, starts[0], starts[1], null), starts.map { it.parentOperation })
         }
 
-        test("nested cache operations retain their external correlation identifier") {
-            val expectedCorrelationId = "home-request-42"
-            val correlatedCache = Kacheable(
-                store,
-                telemetry = telemetry,
-                correlationProvider = { expectedCorrelationId },
-            )
-
-            correlatedCache.cache("outer-cache", 1) {
-                correlatedCache.cache("inner-cache", 1) { "inner" }
-                "outer"
+        test("an unknown store can re-enter the cache during a hit after switching dispatcher") {
+            lateinit var subject: Kacheable
+            var reenter = false
+            val custom = object : KacheableStore by store {
+                override suspend fun get(key: String): String? {
+                    if (reenter) {
+                        reenter = false
+                        withContext(Dispatchers.Default) { subject.cache("from-store", 2) { "inner" } }
+                    }
+                    return store.get(key)
+                }
             }
+            subject = Kacheable(custom)
+            withTestSpan(telemetry) { subject.cache("stored", 1) { "outer" } }
+            reenter = true
+            kotlinx.coroutines.runBlocking {
+                withTestSpan(telemetry) { assertEquals("outer", subject.cache<String>("stored", 1) { error("expected hit") }) }
+            }
+            val starts = telemetry.operations
+            assertEquals("from-store", starts.last().cacheName)
+            assertEquals(starts[1], starts.last().parent)
+        }
 
-            val correlationIds = telemetry.recentEvents()
-                .filter { it.stage == CacheDiagnosticStage.Started }
-                .map { it.context.correlationId }
-                .toSet()
-            assertEquals(setOf(expectedCorrelationId), correlationIds)
+        test("sibling loaders do not exchange parents or request ids") {
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            coroutineScope {
+                val first = async {
+                    withTestSpan(telemetry, "one") {
+                        cache.cache("one", 1) {
+                            entered.complete(Unit)
+                            release.await()
+                            cache.cache("inner-one", 1) { "first" }
+                        }
+                    }
+                }
+                entered.await()
+                withTestSpan(telemetry, "two") {
+                    cache.cache("two", 2) {
+                        release.complete(Unit)
+                        yield()
+                        cache.cache("inner-two", 2) { "second" }
+                    }
+                }
+                first.await()
+            }
+            val starts = telemetry.operations.associateBy { it.cacheName }
+            for (id in listOf("one", "two")) {
+                assertEquals(starts.getValue(id), starts.getValue("inner-$id").parent)
+                assertEquals(id, starts.getValue("inner-$id").requestId)
+                assertEquals(null, starts.getValue(id).parent?.operation)
+            }
+        }
+
+        test("a background loader can nest after the initiating caller completes") {
+            val release = CompletableDeferred<Unit>()
+            coroutineScope {
+                val subject = Kacheable(store, backgroundScope = this)
+                withTestSpan(telemetry, "request") {
+                    val result = subject.cache(telemetryBackgroundCache(12),
+                        missPolicy = CacheMissPolicy.loadInBackground { "fallback" }) {
+                        release.await()
+                        subject.cache("late-child", 1) { "value" }
+                    }
+                    assertEquals("fallback", result)
+                }
+                release.complete(Unit)
+            }
+            assertEquals(2, telemetry.operations.size)
+            val (caller, nested) = telemetry.operations
+            assertTrue(nested.parent?.descriptor is CacheStep.Background)
+            assertEquals(caller, nested.parent?.parent)
+            assertEquals("request", nested.requestId)
+        }
+
+        test("pre-cancelled hot hits have the same behavior with and without a request span") {
+            cache.cache("primed", 1) { "value" }
+            suspend fun CoroutineScope.checkHit() {
+                var observed: String? = null
+                val job = async {
+                    currentCoroutineContext().cancel()
+                    observed = cache.cache<String>("primed", 1) { error("unexpected miss") }
+                }
+                job.join()
+                assertTrue(job.isCancelled)
+                assertEquals("value", observed)
+            }
+            coroutineScope { checkHit() }
+            withTestSpan(telemetry) { checkHit() }
+            assertTrue(telemetry.spans.isEmpty())
+        }
+
+        test("a cancelled loader is observed once and leaves no parent") {
+            withTestSpan(telemetry) {
+                val entered = CompletableDeferred<Unit>()
+                val job = async {
+                    cache.cache<String>("cancelled", 1) {
+                        entered.complete(Unit)
+                        kotlinx.coroutines.awaitCancellation()
+                    }
+                }
+                entered.await()
+                job.cancel()
+                job.join()
+                cache.cache("after", 1) { "ok" }
+            }
+            assertEquals(listOf(CacheOutcome.Cancelled, CacheOutcome.Loaded), telemetry.operations.map { it.outcome })
+            assertEquals(null, telemetry.operations.last().parent?.operation)
+        }
+
+        test("the explicit child has the real enclosing span and restores its parent on failure") {
+            withTestSpan(telemetry) {
+                cache.cache("parent", 1) {
+                    val parent = checkNotNull(currentScope())
+                    val failure = IllegalArgumentException("loader")
+                    try {
+                        cache.cache<String>("failing", 1) {
+                            yield()
+                            val child = checkNotNull(currentScope())
+                            assertTrue(child.parent === parent)
+                            throw failure
+                        }
+                        error("expected failure")
+                    } catch (e: IllegalArgumentException) {
+                        assertEquals(failure.message, e.message)
+                        // Debug stack recovery may wrap a copy around the original.
+                        assertTrue(generateSequence<Throwable>(e) { it.cause }.any { it === failure })
+                    }
+                    assertTrue(currentScope() === parent)
+                    "outer"
+                }
+            }
+            assertEquals(null, currentScope())
         }
 
         test("request-scoped correlation is inherited by sibling cache operations") {
             val expectedCorrelationId = "home-request-siblings"
 
-            withCacheCorrelation(expectedCorrelationId) {
+            withTestSpan(telemetry, expectedCorrelationId) {
                 coroutineScope {
                     awaitAll(
                         async { cache.cache("sibling-cache-one", 1) { "one" } },
@@ -137,113 +270,20 @@ val CacheTelemetrySpec by testSuite {
                 }
             }
 
-            val starts = telemetry.recentEvents().filter { it.stage == CacheDiagnosticStage.Started }
-            assertEquals(
-                setOf(expectedCorrelationId),
-                starts.map { it.context.correlationId }.toSet(),
-            )
-            assertTrue(starts.all { it.context.parentOperationId == null })
+            val starts = telemetry.operations
+            assertEquals(2, starts.size)
+            assertEquals(setOf(expectedCorrelationId), starts.map { it.requestId }.toSet())
+            assertTrue(starts.all { it.parentOperation == null })
         }
 
-        test("ranked summary identifies the cache with the most retained wait time") {
-            telemetry.recordDiagnosticOperation("slow-cache", waitNanos = 50, loaderNanos = 10)
-            telemetry.recordDiagnosticOperation("fast-cache", waitNanos = 5, loaderNanos = 20)
-
-            val summary = telemetry.summary(sortBy = CacheSummarySort.TotalWait)
-
-            assertEquals(listOf("slow-cache", "fast-cache"), summary.rows.map { it.cacheName })
-            assertEquals(50, summary.rows.first().totalWaitDurationNanos)
-            assertEquals(50, summary.rows.first().admissionWaitDurationNanos)
-            assertEquals(0, summary.rows.first().redisSingleFlightWaitDurationNanos)
-        }
-
-        test("ranked summary separates admission and single-flight wait totals") {
-            telemetry.recordDiagnosticOperation(
-                "admission-cache",
-                waitNanos = 40,
-                loaderNanos = 5,
-                waitReason = CacheWaitReason.ConcurrencyLimit,
-            )
-            telemetry.recordDiagnosticOperation(
-                "redis-joiner-cache",
-                waitNanos = 20,
-                loaderNanos = 5,
-                waitReason = CacheWaitReason.RedisSingleFlight,
-            )
-
-            val summary = telemetry.summary(sortBy = CacheSummarySort.RedisSingleFlightWait)
-
-            assertEquals("redis-joiner-cache", summary.rows.first().cacheName)
-            assertEquals(20, summary.rows.first().redisSingleFlightWaitDurationNanos)
-            assertEquals(0, summary.rows.first().admissionWaitDurationNanos)
-        }
-
-        test("in-memory telemetry exposes current and peak loader and waiter activity") {
-            val observation = telemetry.begin(
-                CacheOperation("activity-cache", CacheStorageKind.String),
-            )
-
-            observation.loadWaitStarted(CacheWaitReason.ConcurrencyLimit, CacheLoadRole.Leader)
-            observation.loaderStarted(CacheLoadTrigger.Miss, CacheExecution.Foreground)
-
-            val active = assertNotNull(telemetry.snapshot()["activity-cache"].singleOrNull())
-            assertEquals(1, active.waiters.current)
-            assertEquals(1, active.waiters.peak)
-            assertEquals(1, active.foregroundLoaders.current)
-            assertEquals(1, active.foregroundLoaders.peak)
-
-            observation.loadWait(CacheWaitReason.ConcurrencyLimit, CacheLoadRole.Leader, 1)
-            observation.loaderCompleted(
-                CacheLoadTrigger.Miss,
-                CacheExecution.Foreground,
-                CacheLoadResult.Success,
-                1,
-            )
-
-            val completed = assertNotNull(telemetry.snapshot()["activity-cache"].singleOrNull())
-            assertEquals(0, completed.waiters.current)
-            assertEquals(0, completed.foregroundLoaders.current)
-            assertEquals(1, completed.waiters.peak)
-            assertEquals(1, completed.foregroundLoaders.peak)
-        }
-
-        test("reset can restart diagnostic identifiers for isolated local sessions") {
-            val first = telemetry.begin(CacheOperation("first", CacheStorageKind.String))
-            telemetry.reset(resetIdentifiers = true)
-
-            val afterReset = telemetry.begin(CacheOperation("after-reset", CacheStorageKind.String))
-
-            assertEquals(first.operationId, afterReset.operationId)
-        }
-
-        test("diagnostic event retention drops the oldest events at its configured bound") {
-            val retainedEventCount = 3
-            val boundedTelemetry = InMemoryCacheTelemetry(recentEventCapacity = retainedEventCount)
-            val boundedCache = Kacheable(InMemoryKacheableStore(), telemetry = boundedTelemetry)
-
-            boundedCache.cache("bounded-cache", 1) { "value" }
-
-            assertEquals(retainedEventCount, boundedTelemetry.recentEvents().size)
-        }
-
-        test("diagnostic events never retain cache arguments") {
+        test("diagnostic events never retain cache arguments or returned values") {
             val sensitiveArgument = "sensitive-argument"
 
-            cache.cache("bounded-cache", sensitiveArgument) { "value" }
-
-            assertTrue(telemetry.recentEvents().none { sensitiveArgument in it.toString() })
-        }
-
-        test("snapshot flow starts with the current immutable aggregate state") {
-            cache.cache("flow-cache", 1) { "value" }
-
-            val firstSnapshot = telemetry.snapshots(1.seconds).first()
-
-            firstSnapshot.assertOperationCounts(
-                cacheName = "flow-cache",
-                loaded = 1,
-                cached = 0,
-            )
+            val sensitiveResult = "sensitive-payload"
+            withTestSpan(telemetry) { cache.cache("bounded-cache", sensitiveArgument) { sensitiveResult } }
+            val recorded = telemetry.spans.map { it.descriptor } + telemetry.events
+            assertTrue(recorded.isNotEmpty())
+            assertTrue(recorded.none { sensitiveArgument in it.toString() || sensitiveResult in it.toString() })
         }
 
         test("local single-flight reports one joiner and one loader execution") {
@@ -253,7 +293,7 @@ val CacheTelemetrySpec by testSuite {
             val loaderStarted = CompletableDeferred<Unit>()
             val releaseLoader = CompletableDeferred<Unit>()
 
-            coroutineScope {
+            withTestSpan(telemetry) {
                 val leader = async(start = CoroutineStart.UNDISPATCHED) {
                     singleFlightCache.cache("single-flight-telemetry", 1) {
                         loaderStarted.complete(Unit)
@@ -269,24 +309,25 @@ val CacheTelemetrySpec by testSuite {
                 awaitAll(leader, joiner)
             }
 
-            telemetry.snapshot().assertSingleFlight(
-                cacheName = "single-flight-telemetry",
-                loaderExecutions = 1,
-                localJoiners = 1,
-            )
+            val steps = telemetry.spans.filter { it.cacheName == "single-flight-telemetry" }
+            assertEquals(1, steps.count { it.descriptor is CacheStep.Load && it.finished })
+            assertEquals(1, steps.count {
+                (it.descriptor as? CacheStep.Wait)?.reason == CacheWaitReason.LocalSingleFlight && it.finished
+            })
         }
 
         test("loader completion is reported before cache storage finishes") {
             val blockingStore = WriteBlockingStore()
-            val observedCache = Kacheable(blockingStore, telemetry = telemetry)
+            val observedCache = Kacheable(blockingStore)
 
-            coroutineScope {
+            withTestSpan(telemetry) {
                 val invocation = async(start = CoroutineStart.UNDISPATCHED) {
                     observedCache.cache("loader-boundary", 1) { "value" }
                 }
                 blockingStore.writeStarted.await()
 
-                telemetry.assertLoaderCompletedBeforeStorageWrite()
+                assertTrue(telemetry.spans.single { it.descriptor is CacheStep.Load }.finished)
+                assertTrue(telemetry.events.none { it is CacheEvent.WriteCompleted })
 
                 blockingStore.releaseWrite.complete(Unit)
                 invocation.await()
@@ -297,10 +338,9 @@ val CacheTelemetrySpec by testSuite {
             val loaderStarted = CompletableDeferred<Unit>()
             val releaseLoader = CompletableDeferred<Unit>()
 
-            coroutineScope {
+            withTestSpan(telemetry) {
                 val backgroundCache = Kacheable(
                     InMemoryKacheableStore(),
-                    telemetry = telemetry,
                     backgroundScope = this,
                 )
                 val result = backgroundCache.cache(
@@ -314,33 +354,25 @@ val CacheTelemetrySpec by testSuite {
 
                 loaderStarted.await()
                 assertEquals("fallback", result)
-                telemetry.assertBackgroundFallbackCompleted()
+                val operation = telemetry.operations.single()
+                assertTrue(operation.finished)
+                assertEquals(CacheOutcome.BackgroundFallback, operation.outcome)
+                assertFalse(telemetry.spans.single { it.descriptor is CacheStep.Load }.finished)
                 releaseLoader.complete(Unit)
             }
-
-            telemetry.assertLoaderFinishedAfterBackgroundFallback()
-        }
-
-        test("telemetry implementation failures cannot change cache behavior") {
-            val brokenTelemetry = CacheTelemetry { error("telemetry failed") }
-            val cacheWithBrokenTelemetry = Kacheable(
-                InMemoryKacheableStore(),
-                telemetry = brokenTelemetry,
-            )
-
-            val result = cacheWithBrokenTelemetry.cache("safe-cache", 1) { "value" }
-
-            assertEquals("value", result)
+            assertTrue(telemetry.spans.single { it.descriptor is CacheStep.Load }.finished)
         }
 
         test("blocking cache operations report loaded and usable cached outcomes") {
-            val blockingFixture = BlockingCacheFixture(telemetry = telemetry)
+            val blockingFixture = BlockingCacheFixture()
 
-            repeat(2) {
-                blockingFixture.cache("blocking-telemetry", 1) { "value" }
+            withBlockingTestSpan(telemetry) {
+                repeat(2) {
+                    assertEquals("value", blockingFixture.cache("blocking-telemetry", 1) { "value" })
+                }
             }
 
-            telemetry.snapshot().assertOperationCounts(
+            telemetry.assertOperationCounts(
                 cacheName = "blocking-telemetry",
                 loaded = 1,
                 cached = 1,
@@ -349,44 +381,19 @@ val CacheTelemetrySpec by testSuite {
 
         test("typed entry invalidation reports a successful maintenance operation") {
             val entry = telemetryBackgroundCache(2)
-            cache.cache(entry) { "value" }
+            withTestSpan(telemetry) {
+                cache.cache(entry) { "value" }
 
-            cache.invalidate(entry)
+                cache.invalidate(entry)
+            }
 
-            val series = assertNotNull(
-                telemetry.snapshot()["background-telemetry"].singleOrNull(),
-                "Missing telemetry series for background-telemetry",
-            )
-            assertEquals(
-                1,
-                series.maintenance[
-                    CacheMaintenanceMetric(
-                        CacheMaintenanceOperation.InvalidateEntry,
-                        CacheMaintenanceResult.Success,
-                    )
-                ],
-            )
+            val maintenance = telemetry.spans.single { it.descriptor is CacheStep.Maintenance }
+            val descriptor = maintenance.descriptor as CacheStep.Maintenance
+            assertEquals("background-telemetry", descriptor.cacheName)
+            assertEquals(CacheMaintenanceOperation.InvalidateEntry, descriptor.operation)
+            assertTrue(maintenance.finished && !maintenance.skipped && maintenance.failure == null)
         }
     }
-}
-
-private fun InMemoryCacheTelemetry.recordDiagnosticOperation(
-    cacheName: String,
-    waitNanos: Long,
-    loaderNanos: Long,
-    waitReason: CacheWaitReason = CacheWaitReason.ConcurrencyLimit,
-) {
-    val observation = begin(CacheOperation(cacheName, CacheStorageKind.String))
-    observation.loadWaitStarted(waitReason, CacheLoadRole.Leader)
-    observation.loadWait(waitReason, CacheLoadRole.Leader, waitNanos)
-    observation.loaderStarted(CacheLoadTrigger.Miss, CacheExecution.Foreground)
-    observation.loaderCompleted(
-        CacheLoadTrigger.Miss,
-        CacheExecution.Foreground,
-        CacheLoadResult.Success,
-        loaderNanos,
-    )
-    observation.complete(CacheOperationResult.Loaded, waitNanos + loaderNanos)
 }
 
 private class WriteBlockingStore(
@@ -402,63 +409,11 @@ private class WriteBlockingStore(
     }
 }
 
-private fun CacheTelemetrySnapshot.assertOperationCounts(
-    cacheName: String,
-    loaded: Long,
-    cached: Long,
-) {
-    val series = assertNotNull(this[cacheName].singleOrNull(), "Missing telemetry series for $cacheName")
-    assertEquals(loaded, series.operations.getValue(CacheOperationResult.Loaded), "$cacheName loaded operations")
-    assertEquals(cached, series.operations.getValue(CacheOperationResult.CachedValue), "$cacheName cached operations")
-    assertTrue(
-        series.storageReads.getValue(CacheReadResult.Present) >= cached,
-        "$cacheName should have at least one present physical read per cached result",
-    )
-}
-
-private fun CacheTelemetrySnapshot.assertSingleFlight(
-    cacheName: String,
-    loaderExecutions: Long,
-    localJoiners: Long,
-) {
-    val series = assertNotNull(this[cacheName].singleOrNull(), "Missing telemetry series for $cacheName")
-    assertEquals(loaderExecutions, series.loaderDuration.count, "$cacheName loader executions")
-    val joiners = series.loadWaits
-        .filterKeys { (reason, _) -> reason == CacheWaitReason.LocalSingleFlight }
-        .values
-        .sum()
-    assertEquals(localJoiners, joiners, "$cacheName local single-flight joiners")
-}
-
-private fun InMemoryCacheTelemetry.assertBackgroundFallbackCompleted() {
-    assertTrue(
-        recentEvents().any {
-            (it.stage as? CacheDiagnosticStage.Completed)?.result ==
-                CacheOperationResult.BackgroundFallback
-        },
-        "Expected the caller-visible background fallback to be completed",
-    )
-}
-
-private fun InMemoryCacheTelemetry.assertLoaderCompletedBeforeStorageWrite() {
-    val events = recentEvents()
-    assertTrue(
-        events.any { it.stage is CacheDiagnosticStage.LoaderCompleted },
-        "Expected loader completion while the storage write is blocked",
-    )
-    assertTrue(
-        events.none { it.stage is CacheDiagnosticStage.StorageWrite },
-        "Storage write completion must not be reported while the write is blocked",
-    )
-}
-
-private fun InMemoryCacheTelemetry.assertLoaderFinishedAfterBackgroundFallback() {
-    val events = recentEvents()
-    val completedIndex = events.indexOfFirst {
-        (it.stage as? CacheDiagnosticStage.Completed)?.result ==
-            CacheOperationResult.BackgroundFallback
+private fun CacheRecorder.assertOperationCounts(cacheName: String, loaded: Int, cached: Int) {
+    val calls = operations.filter { it.cacheName == cacheName }
+    assertEquals(loaded, calls.count { it.outcome == CacheOutcome.Loaded }, "$cacheName loaded operations")
+    assertEquals(cached, calls.count { it.outcome == CacheOutcome.CachedValue }, "$cacheName cached operations")
+    for (hit in calls.filter { it.outcome == CacheOutcome.CachedValue }) {
+        assertTrue(hit.events.any { it is CacheEvent.ReadCompleted && it.result == CacheReadResult.Present })
     }
-    val loaderIndex = events.indexOfFirst { it.stage is CacheDiagnosticStage.LoaderCompleted }
-    assertTrue(completedIndex >= 0, "Missing background fallback completion event")
-    assertTrue(loaderIndex > completedIndex, "Expected the background loader event after fallback completion")
 }

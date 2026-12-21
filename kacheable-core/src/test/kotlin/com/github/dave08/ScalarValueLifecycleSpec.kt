@@ -1,12 +1,11 @@
 package com.github.dave08
 
 import com.github.dave08.kacheable.CacheConfig
-import com.github.dave08.kacheable.CacheDiagnosticStage
+import com.github.dave08.kacheable.CacheEvent
 import com.github.dave08.kacheable.CacheMissPolicy
 import com.github.dave08.kacheable.CacheReadAttempt
 import com.github.dave08.kacheable.CacheRefreshPolicy
 import com.github.dave08.kacheable.CacheResilienceConfig
-import com.github.dave08.kacheable.InMemoryCacheTelemetry
 import com.github.dave08.kacheable.Kacheable
 import com.github.dave08.kacheable.SingleFlightMode
 import com.github.dave08.kacheable.blocking.BlockingKacheable
@@ -25,26 +24,25 @@ import kotlin.time.Duration
 
 val ScalarValueLifecycleSpec by testSuite {
     test("scalar misses only re-read after a configured snapshot and always recheck local admission") {
-        val telemetry = InMemoryCacheTelemetry(recentEventCapacity = 64)
+        val telemetry = CacheRecorder()
         val snapshotName = "scalar-with-snapshot"
         val cache = Kacheable(
             InMemoryKacheableStore(),
             configs = mapOf(snapshotName to CacheConfig(snapshotName, snapshot = persistentSnapshot(flushInterval = Duration.ZERO))),
             defaultResilience = CacheResilienceConfig(singleFlight = SingleFlightMode.Local, maxConcurrentLoads = 1),
-            telemetry = telemetry,
         )
         val typed = cacheKey("typed-scalar", returns<String>(), exact(keyPart<Int>("id")))
         val snapshotted = cacheKey(snapshotName, returns<String>(), exact(keyPart<Int>("id")))
 
-        assertEquals("raw", cache.cache("raw-scalar", 1) { "raw" })
-        assertEquals("typed", cache.cache(typed(1)) { "typed" })
-        assertEquals("snapshot", cache.cache(snapshotted(1)) { "snapshot" })
+        withTestSpan(telemetry) {
+            assertEquals("raw", cache.cache("raw-scalar", 1) { "raw" })
+            assertEquals("typed", cache.cache(typed(1)) { "typed" })
+            assertEquals("snapshot", cache.cache(snapshotted(1)) { "snapshot" })
+        }
 
-        val attempts = telemetry.recentEvents()
-            .mapNotNull { event ->
-                (event.stage as? CacheDiagnosticStage.StorageRead)?.let { event.context.cacheName to it.attempt }
-            }
-            .groupBy({ it.first }, { it.second })
+        val attempts = telemetry.operations.associate { operation ->
+            operation.cacheName to operation.events.filterIsInstance<CacheEvent.ReadCompleted>().map { it.attempt }
+        }
         val withoutSnapshot = listOf(CacheReadAttempt.Hot, CacheReadAttempt.SingleFlightRecheck)
         assertEquals(withoutSnapshot, attempts["raw-scalar"])
         assertEquals(withoutSnapshot, attempts["typed-scalar"])

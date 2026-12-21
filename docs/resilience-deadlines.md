@@ -33,7 +33,7 @@ old fields.
   the new `invoke(LoadOnlyEntryRef, block)` overload to a supporting runtime. The interface's default
   implementation throws `UnsupportedOperationException` for load-only calls.
 - Update exhaustive storage-kind mappings for `CacheStorageKind.LoadOnly` and handle
-  `CacheDiagnosticStage.ResilienceFailure` where diagnostic event detail is consumed.
+  `CacheEvent.ResilienceFailure` where diagnostic event detail is consumed.
 
 ## Clock boundaries
 
@@ -140,10 +140,10 @@ apply to them. No worker pool or interruption mechanism is introduced.
 
 ## Telemetry
 
-Existing loader Timeout/Cancelled/Failure results and wait gauges remain. The additive
-`CacheResilienceObservation.resilienceFailure(stage, result)` event uses only bounded stages
-Execution/Coordination/Cleanup and Timeout/Failure results. This optional interface leaves the
-original `CacheObservation` contract unchanged. In-memory snapshots expose `resilienceFailures`;
-custom adapters opt into the new interface to export it. Redis compatibility wait events retain
-their original Joiner role even when the caller later executes the loader. See
+`CacheEvent.ResilienceFailure` identifies the bounded stage (`Execution`, `Coordination`
+or `Cleanup`) and result (`Timeout` or `Failure`). Micrometer and OpenTelemetry
+record these events independently of the caller's outcome, so a cleanup failure
+can be visible even when the caller receives a value. Loader results and wait
+gauges retain their own meanings. Redis compatibility waits keep the `Joiner`
+role even when the caller later executes the loader. See
 [cache telemetry and tracing](telemetry-and-tracing.md) for adapter details.

@@ -1,16 +1,20 @@
 package com.github.dave08.kacheable.internal.storage.string
 
+import com.github.dave08.kacheable.internal.enabled
 import com.github.dave08.kacheable.CacheConfig
 import com.github.dave08.kacheable.CacheNamingStrategy
+import com.github.dave08.kacheable.CacheOperationDescriptor
 import com.github.dave08.kacheable.CacheReturn
 import com.github.dave08.kacheable.CacheStorage
+import com.github.dave08.kacheable.CacheStorageKind
+import com.github.dave08.kacheable.Observer
 import com.github.dave08.kacheable.StoredCacheAllRef
 import com.github.dave08.kacheable.StoredCacheEntryRef
 import com.github.dave08.kacheable.StoredCachePartRef
 import com.github.dave08.kacheable.blocking.store.BlockingKacheableStore
-import com.github.dave08.kacheable.internal.storage.BlockingTypedStorage
-import com.github.dave08.kacheable.internal.CacheTelemetryRuntime
 import com.github.dave08.kacheable.internal.BlockingLoadConcurrencyCoordinator
+import com.github.dave08.kacheable.internal.blockingObserver
+import com.github.dave08.kacheable.internal.storage.BlockingTypedStorage
 import com.github.dave08.kacheable.internal.storage.CacheEntryNamer
 import com.github.dave08.kacheable.internal.storage.delete
 import com.github.dave08.kacheable.internal.storage.invokeAtAddress
@@ -21,7 +25,6 @@ internal class BlockingStringTypedStorage(
     private val configs: Map<String, CacheConfig>,
     namingStrategy: CacheNamingStrategy,
     private val loadCoordinator: BlockingLoadConcurrencyCoordinator,
-    private val telemetryRuntime: CacheTelemetryRuntime,
 ) : BlockingTypedStorage<CacheStorage.String> {
     override val storage: CacheStorage.String = CacheStorage.String
     private val entryNamer = CacheEntryNamer(namingStrategy)
@@ -42,12 +45,9 @@ internal class BlockingStringTypedStorage(
         entryRef: StoredCacheEntryRef<CacheStorage.String>,
         returnView: CacheReturn<R, *>,
         saveResultIf: (R) -> Boolean,
+        observation: Observer,
         block: () -> R,
-    ): R = telemetryRuntime.observeBlocking(
-        entryRef.name,
-        com.github.dave08.kacheable.CacheStorageKind.String,
-        entryRef.loadConcurrency,
-    ) { observation -> store.invokeAtAddress(
+    ): R = store.invokeAtAddress(
         entryName = StringStorageStrategy.storeEntryName(entryNamer.nameEntry(entryRef.name, entryRef.cacheArgs)),
         cacheName = entryRef.name,
         configs = configs,
@@ -57,7 +57,7 @@ internal class BlockingStringTypedStorage(
         saveResultIf = saveResultIf,
         observation = observation,
         block = block,
-    ) }
+    )
 
     fun <R> invoke(
         name: String,
@@ -65,26 +65,27 @@ internal class BlockingStringTypedStorage(
         params: Array<out Any?>,
         saveResultIf: (R) -> Boolean,
         block: () -> R,
-    ): R = telemetryRuntime.observeBlocking(name, com.github.dave08.kacheable.CacheStorageKind.String) { observation -> store.invokeAtAddress(
-        entryName = StringStorageStrategy.storeEntryName(entryNamer.nameEntry(name, params)),
-        cacheName = name,
-        configs = configs,
-        loadCoordinator = loadCoordinator,
-        loadConcurrency = null,
-        codec = codec,
-        saveResultIf = saveResultIf,
-        observation = observation,
-        block = block,
-    ) }
-
-    fun <R> invalidate(
-        vararg keys: Pair<String, List<Any>>,
-        block: () -> R,
     ): R {
+        fun execute(observation: Observer): R = store.invokeAtAddress(
+            entryName = StringStorageStrategy.storeEntryName(entryNamer.nameEntry(name, params)),
+            cacheName = name,
+            configs = configs,
+            loadCoordinator = loadCoordinator,
+            loadConcurrency = null,
+            codec = codec,
+            saveResultIf = saveResultIf,
+            observation = observation,
+            block = block,
+        )
+
+        val observer = blockingObserver()
+        if (!observer.enabled) return execute(observer)
+        return observer.blockingSpan(CacheOperationDescriptor(name, CacheStorageKind.String)) { execute(it) }
+    }
+
+    fun invalidate(keys: Array<out Pair<String, List<Any>>>) {
         keys.forEach { (name, params) ->
             store.delete(StringStorageStrategy.storeEntryName(entryNamer.nameEntry(name, params.toTypedArray())).key)
         }
-        return block()
     }
-
 }

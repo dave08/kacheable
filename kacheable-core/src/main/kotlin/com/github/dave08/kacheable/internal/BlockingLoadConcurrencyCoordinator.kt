@@ -6,6 +6,7 @@ import com.github.dave08.kacheable.CacheWaitReason
 import com.github.dave08.kacheable.LoadConcurrencyConfig
 import com.github.dave08.kacheable.LoadConcurrencyGroup
 import com.github.dave08.kacheable.LoadConcurrencySettings
+import com.github.dave08.kacheable.Observer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
@@ -20,7 +21,7 @@ internal class BlockingLoadConcurrencyCoordinator(
     fun <R> withPermit(
         cacheName: String,
         group: LoadConcurrencyGroup?,
-        observation: OperationObservation,
+        observation: Observer,
         block: () -> R,
     ): R {
         val resolved = resolve(cacheName, group) ?: return block()
@@ -60,47 +61,46 @@ internal class BlockingLoadConcurrencyCoordinator(
         private val semaphore = Semaphore(config.maxConcurrentLoads)
         private val queued = AtomicInteger()
 
-        fun acquire(observation: OperationObservation): BlockingLoadPermit {
+        fun acquire(observation: Observer): BlockingLoadPermit {
             if (semaphore.tryAcquire()) return BlockingLoadPermit(semaphore)
 
-            observation.loadWaitStarted(CacheWaitReason.ConcurrencyLimit, CacheLoadRole.Leader)
-            val waitStarted = observation.startTimer()
+            var acquired = false
             try {
-                val queueSize = queued.incrementAndGet()
-                if (config.maxQueuedLoads?.let { queueSize > it } == true) {
-                    queued.decrementAndGet()
-                    throw CacheLoadRejectedException(
-                        "Load concurrency '$name' rejected a load because its queue is full.",
-                    )
-                }
-
-                try {
-                    val acquired = config.queueTimeout?.let { timeout ->
-                        semaphore.tryAcquire(timeout.inWholeNanoseconds, TimeUnit.NANOSECONDS)
-                    } ?: run {
-                        semaphore.acquire()
-                        true
-                    }
-                    if (!acquired) {
+                observation.blockingSpan(waitStart(CacheWaitReason.ConcurrencyLimit, CacheLoadRole.Leader)) {
+                    val queueSize = queued.incrementAndGet()
+                    if (config.maxQueuedLoads?.let { queueSize > it } == true) {
+                        queued.decrementAndGet()
                         throw CacheLoadRejectedException(
-                            "Load concurrency '$name' rejected a load after its queue timeout.",
+                            "Load concurrency '$name' rejected a load because its queue is full.",
                         )
                     }
-                    return BlockingLoadPermit(semaphore)
-                } catch (interrupted: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    throw CacheLoadRejectedException(
-                        "Load concurrency '$name' was interrupted while waiting.",
-                    )
-                } finally {
-                    queued.decrementAndGet()
+
+                    try {
+                        acquired = config.queueTimeout?.let { timeout ->
+                            semaphore.tryAcquire(timeout.inWholeNanoseconds, TimeUnit.NANOSECONDS)
+                        } ?: run {
+                            semaphore.acquire()
+                            true
+                        }
+                        if (!acquired) {
+                            throw CacheLoadRejectedException(
+                                "Load concurrency '$name' rejected a load after its queue timeout.",
+                            )
+                        }
+                    } catch (interrupted: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw CacheLoadRejectedException(
+                            "Load concurrency '$name' was interrupted while waiting.",
+                        )
+                    } finally {
+                        queued.decrementAndGet()
+                    }
                 }
-            } finally {
-                observation.loadWait(
-                    CacheWaitReason.ConcurrencyLimit,
-                    CacheLoadRole.Leader,
-                    waitStarted,
-                )
+                return BlockingLoadPermit(semaphore)
+            } catch (failure: Throwable) {
+                // The caller cannot release a permit until the wait span has finished.
+                if (acquired) semaphore.release()
+                throw failure
             }
         }
     }

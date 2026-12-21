@@ -8,11 +8,11 @@ import com.github.dave08.kacheable.CacheReturn
 import com.github.dave08.kacheable.CacheStorage
 import com.github.dave08.kacheable.EnumMemberCacheReturn
 import com.github.dave08.kacheable.IsMemberCacheReturn
+import com.github.dave08.kacheable.Observer
 import com.github.dave08.kacheable.StoredCacheAllRef
 import com.github.dave08.kacheable.StoredCacheEntryRef
 import com.github.dave08.kacheable.StoredCachePartRef
 import com.github.dave08.kacheable.internal.CacheLoadCoordinator
-import com.github.dave08.kacheable.internal.CacheTelemetryRuntime
 import com.github.dave08.kacheable.internal.storage.TypedStorage
 import com.github.dave08.kacheable.store.KacheableStore
 import kotlinx.coroutines.CoroutineScope
@@ -23,7 +23,6 @@ internal class SetTypedStorage(
     private val loadCoordinator: CacheLoadCoordinator,
     private val namingStrategy: CacheNamingStrategy,
     private val backgroundScope: () -> CoroutineScope,
-    private val telemetryRuntime: CacheTelemetryRuntime,
 ) : TypedStorage<CacheStorage.Set> {
     override val storage: CacheStorage.Set = CacheStorage.Set
     private val entryNamer = com.github.dave08.kacheable.internal.storage.CacheEntryNamer(namingStrategy)
@@ -61,12 +60,9 @@ internal class SetTypedStorage(
         missPolicy: CacheMissPolicy<R>,
         refreshPolicy: CacheRefreshPolicy<R>,
         storeResultIf: (R) -> Boolean,
+        observation: Observer,
         block: suspend (previous: R?) -> R,
-    ): R = telemetryRuntime.observe(
-        entryRef.name,
-        com.github.dave08.kacheable.CacheStorageKind.Set,
-        entryRef.loadConcurrency,
-    ) { observation -> when (returnView) {
+    ): R = when (returnView) {
         is IsMemberCacheReturn -> SetStorageStrategy.invokeMembership(
             store = store,
             configs = configs,
@@ -106,5 +102,5 @@ internal class SetTypedStorage(
         }
 
         else -> error("Set storage does not support return view ${returnView::class.simpleName}.")
-    } }
+    }
 }

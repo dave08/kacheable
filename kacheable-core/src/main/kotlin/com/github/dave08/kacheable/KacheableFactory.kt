@@ -19,8 +19,8 @@ import kotlinx.serialization.json.Json
  *
  * [backgroundScope] is optional. Provide it when the host application wants to own lifecycle for
  * snapshot restore/flush jobs or `CacheMissPolicy.loadInBackground` background loaders. When it
- * is `null`, Kacheable creates an internal supervisor scope only if background work is actually
- * needed.
+ * is `null`, Kacheable creates a supervisor scope only when needed.
+ * The caller can install an [Observer] in the coroutine context for individual requests.
  */
 fun Kacheable(
     store: KacheableStore,
@@ -30,8 +30,6 @@ fun Kacheable(
     defaultResilience: CacheResilienceConfig = CacheResilienceConfig(),
     snapshotStore: CacheSnapshotStore = NoopCacheSnapshotStore,
     backgroundScope: CoroutineScope? = null,
-    telemetry: CacheTelemetry = NoopCacheTelemetry,
-    correlationProvider: CacheCorrelationProvider? = null,
     loadConcurrency: LoadConcurrencySettings = LoadConcurrencySettings(),
 ): Kacheable = KacheableImpl(
     store,
@@ -42,8 +40,6 @@ fun Kacheable(
     loadConcurrency,
     snapshotStore,
     backgroundScope,
-    telemetry = telemetry,
-    correlationProvider = correlationProvider,
 )
 
 @Deprecated(

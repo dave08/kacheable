@@ -1,12 +1,12 @@
 package com.github.dave08
 
+import com.github.dave08.kacheable.CacheEvent
+import com.github.dave08.kacheable.CacheStep
 import com.github.dave08.kacheable.CacheMissPolicy
 import com.github.dave08.kacheable.CacheRefreshPolicy
 import com.github.dave08.kacheable.CacheResilienceConfig
-import com.github.dave08.kacheable.CacheResilienceMetric
 import com.github.dave08.kacheable.CacheResilienceResult
 import com.github.dave08.kacheable.CacheResilienceStage
-import com.github.dave08.kacheable.InMemoryCacheTelemetry
 import com.github.dave08.kacheable.Kacheable
 import com.github.dave08.kacheable.SingleFlightMode
 import com.github.dave08.kacheable.cache
@@ -36,12 +36,11 @@ val SelectedDeadlineRecoverySpec by testSuite(
         .aroundEachTest { action -> withTimeout(5.seconds) { action() } },
 ) {
     test("selected Local join reports one expired coordination budget and retains completed entries") {
-        coroutineScope {
+        val telemetry = CacheRecorder()
+        withTestSpan(telemetry) {
             val key = cacheKey("selected-wait", returns<String>(), exact(keyPart<Int>("id")))
-            val telemetry = InMemoryCacheTelemetry()
             val cache = Kacheable(
                 InMemoryKacheableStore(),
-                telemetry = telemetry,
                 defaultResilience = CacheResilienceConfig(
                     singleFlight = SingleFlightMode.Local,
                     executionTimeout = 2.seconds,
@@ -66,10 +65,9 @@ val SelectedDeadlineRecoverySpec by testSuite(
                 }
                 assertEquals(mapOf(1 to "fallback", 2 to "fallback", 3 to "fallback", 4 to "completed"), result)
 
-                val series = telemetry.snapshot()["selected-wait"].single()
-                val timeout = CacheResilienceMetric(CacheResilienceStage.Coordination, CacheResilienceResult.Timeout)
-                assertEquals(1L, series.resilienceFailures[timeout])
-                assertEquals(0, series.waiters.current)
+                val timeout = CacheEvent.ResilienceFailure(CacheResilienceStage.Coordination, CacheResilienceResult.Timeout)
+                assertEquals(1, telemetry.events.count { it == timeout })
+                assertEquals(0, telemetry.spans.count { it.descriptor is CacheStep.Wait && !it.finished })
             } finally {
                 release.complete(Unit)
                 owner.await()

@@ -18,8 +18,10 @@ val BlockingGuardedAdmissionSpec by testSuite {
                 try {
                     startBlockingLoader()
                     val follower = executor.submit<Map<Int, String>> {
-                        if (many) cache(pages.many("a", listOf(1))) { _, _ -> error("queued loader ran") }
-                        else mapOf(1 to cache(pages("a", 1)) { _, _ -> error("queued loader ran") })
+                        withBlockingTestSpan(telemetry) {
+                            if (many) cache(pages.many("a", listOf(1))) { _, _ -> error("queued loader ran") }
+                            else mapOf(1 to cache(pages("a", 1)) { _, _ -> error("queued loader ran") })
+                        }
                     }
                     awaitAdmissionWait()
                     peer(pages("a", 1)) { _, _ -> "published-during-wait" }
@@ -43,14 +45,8 @@ private class BlockingGuardedAdmissionFixture {
     private val configs = mapOf("pages" to CacheConfig("pages", partition = CachePartitionPolicy.OnDemand()))
     val executor = Executors.newFixedThreadPool(2)
     private var blocker: Future<String>? = null
-    private val telemetry = CacheTelemetry {
-        object : CacheObservation {
-            override fun loadWaitStarted(reason: CacheWaitReason, role: CacheLoadRole) {
-                if (reason == CacheWaitReason.ConcurrencyLimit) queued.countDown()
-            }
-        }
-    }
-    val cache = BlockingKacheable(store, configs = configs, telemetry = telemetry)
+    val telemetry = onWaitStarted(CacheWaitReason.ConcurrencyLimit) { queued.countDown() }
+    val cache = BlockingKacheable(store, configs = configs)
     val peer = BlockingKacheable(store, configs = configs)
     val pages = cacheKey("pages", returns<String>(), key = partitioned(
         partition = keyPart<String>("group"), key = keyPart<Int>("page"),
@@ -59,10 +55,12 @@ private class BlockingGuardedAdmissionFixture {
 
     fun startBlockingLoader() {
         blocker = executor.submit<String> {
-            cache(ordinary(1)) {
-                entered.countDown()
-                check(release.await(10, TimeUnit.SECONDS)) { "blocking loader was not released" }
-                "blocker"
+            withBlockingTestSpan(telemetry) {
+                cache(ordinary(1)) {
+                    entered.countDown()
+                    check(release.await(10, TimeUnit.SECONDS)) { "blocking loader was not released" }
+                    "blocker"
+                }
             }
         }
         check(entered.await(10, TimeUnit.SECONDS)) { "blocking loader did not start" }

@@ -2,11 +2,18 @@
 
 ## Unreleased
 
-- Combine telemetry destinations with `CacheTelemetry.combine`. One destination failing no longer
-  prevents delivery to other destinations in the composite.
-- Add optional [Micrometer and OpenTelemetry modules](docs/telemetry-and-tracing.md#optional-adapters)
-  with configurable latency buckets, span events, optional hit summaries and resilience diagnostics.
-- Compare exporter overhead using the [telemetry acceptance profile](benchmarks/acceptance/README.md#telemetry).
+- Replace the factory's `telemetry` and `correlationProvider` arguments with a scoped
+  `Observer` SPI and [request binding](docs/telemetry-and-tracing.md#binding-a-request).
+  This is a breaking change. Update all cache modules together and recompile callers.
+- Add independent [Micrometer and OpenTelemetry adapters](docs/telemetry-and-tracing.md#optional-adapters).
+  Use a single binding for both. Metrics cover unsampled and detached work. Tracing
+  supports span events, hit summaries, and optional child spans for operations and background work.
+- Remove the production in-memory recorder, history reports and correlation helpers.
+  Core tests use a small private recorder. Migrate consumers of diagnostic reports separately.
+- Record storage reads and writes as timed events. Separate batch admission from loading
+  and distinguish skipped writes from failed writes.
+- Run [telemetry acceptance scenarios](benchmarks/acceptance/README.md#telemetry) in isolated JVMs.
+  Report CPU time and allocations, and flag unstable measurements for investigation.
 
 ## 0.3.0-alpha05
 

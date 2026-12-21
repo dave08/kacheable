@@ -1,36 +1,25 @@
 package com.github.dave08.kacheable.internal
 
 import com.github.dave08.kacheable.CacheConfig
-import com.github.dave08.kacheable.CacheResilienceConfig
-import com.github.dave08.kacheable.CacheLoadRole
-import com.github.dave08.kacheable.CacheLoadRejectedException
+import com.github.dave08.kacheable.CacheEvent
 import com.github.dave08.kacheable.CacheExecution
-import com.github.dave08.kacheable.CacheWaitReason
-import com.github.dave08.kacheable.CacheResilienceStage
+import com.github.dave08.kacheable.CacheLoadRejectedException
+import com.github.dave08.kacheable.CacheLoadRole
+import com.github.dave08.kacheable.CacheResilienceConfig
 import com.github.dave08.kacheable.CacheResilienceResult
+import com.github.dave08.kacheable.CacheResilienceStage
+import com.github.dave08.kacheable.CacheWaitReason
 import com.github.dave08.kacheable.LoadConcurrencyConfig
 import com.github.dave08.kacheable.LoadConcurrencyGroup
 import com.github.dave08.kacheable.LoadConcurrencySettings
 import com.github.dave08.kacheable.LoadOnlyEntryRef
-import com.github.dave08.kacheable.UnresolvedCacheKeyException
+import com.github.dave08.kacheable.Observer
 import com.github.dave08.kacheable.SingleFlightMode
+import com.github.dave08.kacheable.UnresolvedCacheKeyException
 import com.github.dave08.kacheable.store.AdmissionAwareDistributedSingleFlightStore
 import com.github.dave08.kacheable.store.DistributedLoadLease
 import com.github.dave08.kacheable.store.DistributedSingleFlightStore
 import com.github.dave08.kacheable.store.KacheableStore
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.withContext
 import java.util.ArrayDeque
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -39,6 +28,19 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal class CacheLoadCoordinator(
     private val defaultResilience: CacheResilienceConfig,
@@ -78,11 +80,11 @@ internal class CacheLoadCoordinator(
         entryKey: String,
         store: KacheableStore,
         config: CacheConfig?,
-        observation: OperationObservation,
+        observation: Observer,
         loadConcurrencyGroup: LoadConcurrencyGroup?,
         execution: CacheExecution,
-        readCached: suspend () -> R?,
-        loadAndSave: suspend (CacheExecution) -> R,
+        readCached: suspend (Observer) -> R?,
+        loadAndSave: suspend (Observer, CacheExecution) -> R,
         coordinationKey: String? = null,
         loadOnly: LoadOnlyEntryRef<R>? = null,
     ): R {
@@ -96,7 +98,7 @@ internal class CacheLoadCoordinator(
 
         if (unshared && limiter == null && coordinationKey == null && resilience.loadTimeout == null) {
             return withExecutionScope(effectiveExecution, finiteExecution) {
-                attempt.executeOnce { loadAndSave(effectiveExecution) }
+                attempt.executeOnce { loadAndSave(observation, effectiveExecution) }
             }
         }
 
@@ -107,9 +109,9 @@ internal class CacheLoadCoordinator(
 
         val executeLoad = suspend {
             withExecutionScope(effectiveExecution, finiteExecution) {
-                if (coordinationKey == null) executeOwned { loadAndSave(effectiveExecution) }
+                if (coordinationKey == null) executeOwned { loadAndSave(observation, effectiveExecution) }
                 else withPartitionLock(coordinationKey, observation, attempt) {
-                    executeOwned { readCached() ?: loadAndSave(effectiveExecution) }
+                    executeOwned { readCached(observation) ?: loadAndSave(observation, effectiveExecution) }
                 }
             }
         }
@@ -142,7 +144,7 @@ internal class CacheLoadCoordinator(
                         execution = effectiveExecution,
                         observation = observation,
                         attempt = attempt,
-                        readCached = readCached,
+                        readCached = { readCached(observation) },
                         load = executeLoad,
                     )
                 }
@@ -159,7 +161,7 @@ internal class CacheLoadCoordinator(
                             execution = effectiveExecution,
                             attempt = attempt,
                             observation = observation,
-                            readCached = readCached,
+                            readCached = { readCached(observation) },
                             loadAndSave = executeLoad,
                         )
                     }
@@ -170,7 +172,7 @@ internal class CacheLoadCoordinator(
                         resilience = resilience,
                         attempt = attempt,
                         observation = observation,
-                        readCached = readCached,
+                        readCached = { readCached(observation) },
                         loadAndSave = guardedLoad,
                     )
                 }
@@ -188,7 +190,7 @@ internal class CacheLoadCoordinator(
         entryKeys: Set<String>,
         store: KacheableStore,
         config: CacheConfig?,
-        observation: OperationObservation,
+        observation: Observer,
         loadConcurrencyGroup: LoadConcurrencyGroup?,
         execution: CacheExecution,
         readCached: suspend (List<String>) -> Map<String, R>,
@@ -308,10 +310,9 @@ internal class CacheLoadCoordinator(
                         attempt.cleanup(leases.values)
                     }
                     if (pending.isNotEmpty()) {
-                        val started = observation.startTimer()
-                        observation.loadWaitStarted(CacheWaitReason.RedisSingleFlight, CacheLoadRole.Joiner)
-                        try { attempt.wait { delay(DefaultDistributedPollInterval) } }
-                        finally { observation.loadWait(CacheWaitReason.RedisSingleFlight, CacheLoadRole.Joiner, started) }
+                        observation.span(waitStart(CacheWaitReason.RedisSingleFlight, CacheLoadRole.Joiner)) {
+                            attempt.wait { delay(DefaultDistributedPollInterval) }
+                        }
                     }
                 }
                 results
@@ -376,9 +377,7 @@ internal class CacheLoadCoordinator(
 
                 // Publish our entries and release capacity before waiting for another owner.
                 for ((key, deferred) in joined) {
-                    val started = observation.startTimer()
-                    observation.loadWaitStarted(CacheWaitReason.LocalSingleFlight, CacheLoadRole.Joiner)
-                    try {
+                    observation.span(waitStart(CacheWaitReason.LocalSingleFlight, CacheLoadRole.Joiner)) {
                         // Capture owner failures inside the allowance. A deadline thrown by
                         // this attempt ends the loop and belongs to all still-unresolved keys.
                         val outcome = attempt.wait { runCatching { deferred.await() } }
@@ -399,8 +398,6 @@ internal class CacheLoadCoordinator(
                                 }
                             },
                         )
-                    } finally {
-                        observation.loadWait(CacheWaitReason.LocalSingleFlight, CacheLoadRole.Joiner, started)
                     }
                 }
                 result
@@ -424,7 +421,7 @@ internal class CacheLoadCoordinator(
 
     private suspend fun <R> withPartitionLock(
         key: String,
-        observation: OperationObservation,
+        observation: Observer,
         attempt: LoadAttempt,
         block: suspend () -> R,
     ): R {
@@ -450,25 +447,22 @@ internal class CacheLoadCoordinator(
 
     private suspend fun acquirePartitionLock(
         mutex: Mutex,
-        observation: OperationObservation,
+        observation: Observer,
         attempt: LoadAttempt,
     ) {
         if (mutex.tryLock()) return
-        val started = observation.startTimer()
-        observation.loadWaitStarted(CacheWaitReason.PartitionCoordination, CacheLoadRole.Joiner)
         var acquired = false
         try {
-            try {
+            observation.span(waitStart(CacheWaitReason.PartitionCoordination, CacheLoadRole.Joiner)) {
                 attempt.wait {
                     mutex.lock()
                     acquired = true
                 }
-            } catch (failure: Throwable) {
-                if (acquired) mutex.unlock()
-                throw failure
             }
-        } finally {
-            observation.loadWait(CacheWaitReason.PartitionCoordination, CacheLoadRole.Joiner, started)
+        } catch (failure: Throwable) {
+            // A failed wait-span completion must not strand an already acquired partition.
+            if (acquired) mutex.unlock()
+            throw failure
         }
     }
 
@@ -502,7 +496,7 @@ internal class CacheLoadCoordinator(
     private suspend fun <R> withLoadPermit(
         limiter: LoadLimiter?,
         execution: CacheExecution,
-        observation: OperationObservation,
+        observation: Observer,
         attempt: LoadAttempt,
         block: suspend () -> R,
     ): R {
@@ -515,7 +509,7 @@ internal class CacheLoadCoordinator(
     }
 
     private suspend fun acquirePermit(
-        limiter: LoadLimiter?, execution: CacheExecution, observation: OperationObservation, attempt: LoadAttempt,
+        limiter: LoadLimiter?, execution: CacheExecution, observation: Observer, attempt: LoadAttempt,
     ): LoadPermit? {
         if (limiter == null) return null
         limiter.checkNotHeld()
@@ -567,7 +561,7 @@ internal class CacheLoadCoordinator(
 
     private suspend fun <R> runLocalSingleFlight(
         key: Any,
-        observation: OperationObservation,
+        observation: Observer,
         attempt: LoadAttempt,
         load: suspend () -> R,
     ): R {
@@ -596,7 +590,7 @@ internal class CacheLoadCoordinator(
         key: String,
         limiter: LoadLimiter,
         execution: CacheExecution,
-        observation: OperationObservation,
+        observation: Observer,
         attempt: LoadAttempt,
         readCached: suspend () -> R?,
         load: suspend () -> R,
@@ -632,17 +626,14 @@ internal class CacheLoadCoordinator(
 
     private suspend fun <R> awaitLocalFlight(
         deferred: CompletableDeferred<Any?>,
-        observation: OperationObservation,
+        observation: Observer,
         attempt: LoadAttempt,
     ): R {
-        observation.loadWaitStarted(CacheWaitReason.LocalSingleFlight, CacheLoadRole.Joiner)
-        val started = observation.startTimer()
-        try {
-            @Suppress("UNCHECKED_CAST")
-            return attempt.wait { deferred.await() } as R
-        } finally {
-            observation.loadWait(CacheWaitReason.LocalSingleFlight, CacheLoadRole.Joiner, started)
+        val result = observation.span(waitStart(CacheWaitReason.LocalSingleFlight, CacheLoadRole.Joiner)) {
+            attempt.wait { deferred.await() }
         }
+        @Suppress("UNCHECKED_CAST")
+        return result as R
     }
 
     private suspend fun removeLocalFlight(key: Any, deferred: CompletableDeferred<Any?>) {
@@ -674,7 +665,7 @@ internal class CacheLoadCoordinator(
         limiter: LoadLimiter?,
         execution: CacheExecution,
         attempt: LoadAttempt,
-        observation: OperationObservation,
+        observation: Observer,
         readCached: suspend () -> R?,
         loadAndSave: suspend () -> R,
         initialMiss: Boolean = false,
@@ -705,20 +696,27 @@ internal class CacheLoadCoordinator(
                     permit?.release()
                     attempt.cleanup(listOfNotNull(lease))
                 }
-                if (observation.isEnabled && !redisWaitStarted) {
-                    observation.loadWaitStarted(CacheWaitReason.RedisSingleFlight, CacheLoadRole.Joiner)
+                if (observation.enabled && !redisWaitStarted) {
+                    // Only the poll intervals count. Lease attempts, rechecks and admission have their own timing.
+                    observation.event {
+                        CacheEvent.WaitStarted(CacheWaitReason.RedisSingleFlight, CacheLoadRole.Joiner)
+                    }
                     redisWaitStarted = true
                 }
-                val pollStarted = observation.startTimer()
+                val pollStarted = if (observation.enabled) System.nanoTime() else 0L
                 try {
                     attempt.wait { delay(DefaultDistributedPollInterval) }
                 } finally {
-                    if (observation.isEnabled) redisWaitDurationNanos += elapsedSince(pollStarted)
+                    if (observation.enabled) redisWaitDurationNanos += elapsedSince(pollStarted)
                 }
             }
         } finally {
             if (redisWaitStarted) {
-                observation.loadWaitDuration(CacheWaitReason.RedisSingleFlight, CacheLoadRole.Joiner, redisWaitDurationNanos)
+                observation.event {
+                    CacheEvent.WaitCompleted(
+                        CacheWaitReason.RedisSingleFlight, CacheLoadRole.Joiner, redisWaitDurationNanos.coerceAtLeast(0L),
+                    )
+                }
             }
         }
     }
@@ -728,7 +726,7 @@ internal class CacheLoadCoordinator(
         key: String,
         resilience: CacheResilienceConfig,
         attempt: LoadAttempt,
-        observation: OperationObservation,
+        observation: Observer,
         readCached: suspend () -> R?,
         loadAndSave: suspend () -> R,
     ): R {
@@ -741,8 +739,12 @@ internal class CacheLoadCoordinator(
         var loaderDurationNanos = 0L
         var loaderExecuted = false
         val waitStarted = TimeSource.Monotonic.markNow()
-        val started = observation.startTimer()
-        observation.loadWaitStarted(CacheWaitReason.RedisSingleFlight, CacheLoadRole.Joiner)
+        if (observation.enabled) {
+            observation.event {
+                CacheEvent.WaitStarted(CacheWaitReason.RedisSingleFlight, CacheLoadRole.Joiner)
+            }
+        }
+        val started = if (observation.enabled) System.nanoTime() else 0L
         return try {
             val result = distributedStore.runWithDistributedSingleFlight(
                 key = key,
@@ -755,19 +757,22 @@ internal class CacheLoadCoordinator(
                     // coordination allowance when that loop hands ownership to local admission.
                     attempt.accountDistributedWait(waitStarted.elapsedNow())
                     loaderExecuted = true
-                    val loaderStarted = observation.startTimer()
-                    try { loadAndSave() }
-                    finally { loaderDurationNanos = elapsedSince(loaderStarted) }
+                    if (!observation.enabled) loadAndSave() else {
+                        val loaderStarted = System.nanoTime()
+                        try { loadAndSave() }
+                        finally { loaderDurationNanos = elapsedSince(loaderStarted) }
+                    }
                 },
             )
             if (!loaderExecuted) attempt.accountDistributedWait(waitStarted.elapsedNow())
             result
         } finally {
-            val total = elapsedSince(started)
-            observation.loadWaitDuration(
-                CacheWaitReason.RedisSingleFlight, CacheLoadRole.Joiner,
-                (total - loaderDurationNanos).coerceAtLeast(0),
-            )
+            if (observation.enabled) {
+                val duration = (elapsedSince(started) - loaderDurationNanos).coerceAtLeast(0L)
+                observation.event {
+                    CacheEvent.WaitCompleted(CacheWaitReason.RedisSingleFlight, CacheLoadRole.Joiner, duration)
+                }
+            }
         }
     }
 
@@ -798,29 +803,34 @@ internal class CacheLoadCoordinator(
 
         suspend fun acquire(
             execution: CacheExecution,
-            observation: OperationObservation,
+            observation: Observer,
         ): LoadPermit {
             HeldLoadAdmission.checkNotHeld(this, name)
-            val queuedLoad = mutex.withLock {
-                if (grantImmediately(execution)) null else {
-                    if (config.maxQueuedLoads?.let { queue.size >= it } == true) {
-                        observation.resilienceFailure(CacheResilienceStage.Coordination, CacheResilienceResult.Failure)
-                        throw CacheLoadRejectedException(
-                            "Load concurrency '$name' rejected a load because its queue is full.",
-                        )
-                    }
-                    QueuedLoad(execution).also {
-                        queue.addLast(it)
-                        drainQueue()
+            var granted: List<QueuedLoad>? = null
+            val queuedLoad = try {
+                mutex.withLock {
+                    if (grantImmediately(execution)) null else {
+                        if (config.maxQueuedLoads?.let { queue.size >= it } == true) {
+                            throw CacheLoadRejectedException(
+                                "Load concurrency '$name' rejected a load because its queue is full.",
+                            )
+                        }
+                        QueuedLoad(execution).also {
+                            queue.addLast(it)
+                            granted = drainQueue()
+                        }
                     }
                 }
+            } catch (rejected: CacheLoadRejectedException) {
+                observation.event(resilienceFailure(CacheResilienceStage.Coordination, CacheResilienceResult.Failure))
+                throw rejected
             }
+            granted.completeGranted()
             if (queuedLoad == null) return LoadPermit(this, execution)
 
-            observation.loadWaitStarted(CacheWaitReason.ConcurrencyLimit, CacheLoadRole.Leader)
-            val waitStarted = observation.startTimer()
+            // The queue already owns this entry. A throwing span start or end also needs rollback.
             try {
-                try {
+                observation.span(waitStart(CacheWaitReason.ConcurrencyLimit, CacheLoadRole.Leader)) {
                     val acquired = config.queueTimeout?.let { timeout ->
                         withTimeoutOrNull(timeout) {
                             queuedLoad.ready.await()
@@ -831,47 +841,43 @@ internal class CacheLoadCoordinator(
                         true
                     }
                     if (!acquired && !claimBoundaryGrantOrRemove(queuedLoad)) {
-                        observation.resilienceFailure(CacheResilienceStage.Coordination, CacheResilienceResult.Timeout)
+                        observation.event(resilienceFailure(CacheResilienceStage.Coordination, CacheResilienceResult.Timeout))
                         throw CacheLoadRejectedException(
                             "Load concurrency '$name' rejected a load after its queue timeout.",
                         )
                     }
                     currentCoroutineContext().ensureActive()
-                    return LoadPermit(this, execution, wasQueued = true)
-                } catch (t: Throwable) {
-                    withContext(NonCancellable) { abandon(queuedLoad) }
-                    throw t
                 }
-            } finally {
-                observation.loadWait(
-                    CacheWaitReason.ConcurrencyLimit,
-                    CacheLoadRole.Leader,
-                    waitStarted,
-                )
+                return LoadPermit(this, execution, wasQueued = true)
+            } catch (failure: Throwable) {
+                withContext(NonCancellable) { abandon(queuedLoad) }
+                throw failure
             }
         }
 
         fun tryRelease(execution: CacheExecution): Boolean {
             if (!mutex.tryLock()) return false
-            try {
+            val granted = try {
                 releaseAndDrain(execution)
-                return true
             } finally {
                 mutex.unlock()
             }
+            granted.completeGranted()
+            return true
         }
 
         suspend fun release(execution: CacheExecution) {
-            mutex.withLock { releaseAndDrain(execution) }
+            val granted = mutex.withLock { releaseAndDrain(execution) }
+            granted.completeGranted()
         }
 
-        private fun releaseAndDrain(execution: CacheExecution) {
+        private fun releaseAndDrain(execution: CacheExecution): List<QueuedLoad>? {
             releaseGrant(execution)
-            drainQueue()
+            return drainQueue()
         }
 
         private suspend fun abandon(load: QueuedLoad) {
-            mutex.withLock {
+            val granted = mutex.withLock {
                 when (load.state) {
                     QueueState.Queued -> {
                         queue.remove(load)
@@ -885,18 +891,20 @@ internal class CacheLoadCoordinator(
                         drainQueue()
                     }
 
-                    QueueState.Cancelled -> Unit
+                    QueueState.Cancelled -> null
                 }
             }
+            granted.completeGranted()
         }
 
-        private suspend fun claimBoundaryGrantOrRemove(load: QueuedLoad): Boolean =
-            mutex.withLock {
+        private suspend fun claimBoundaryGrantOrRemove(load: QueuedLoad): Boolean {
+            var granted: List<QueuedLoad>? = null
+            val claimed = mutex.withLock {
                 when (load.state) {
                     QueueState.Queued -> {
                         queue.remove(load)
                         load.state = QueueState.Cancelled
-                        drainQueue()
+                        granted = drainQueue()
                         false
                     }
 
@@ -904,8 +912,14 @@ internal class CacheLoadCoordinator(
                     QueueState.Cancelled -> false
                 }
             }
+            granted.completeGranted()
+            return claimed
+        }
 
-        private fun drainQueue() {
+        // Reserve capacity under the lock. A waiter can resume inline when its signal
+        // completes, so publish the grants only after unlocking.
+        private fun drainQueue(): List<QueuedLoad>? {
+            var granted: MutableList<QueuedLoad>? = null
             while (activeLoads < config.maxConcurrentLoads) {
                 val background = queue.firstOrNull {
                     it.execution == CacheExecution.Background && canGrant(it.execution)
@@ -918,7 +932,7 @@ internal class CacheLoadCoordinator(
                     background == null -> foreground
                     foregroundGrantsWhileBackgroundWaits >= ForegroundGrantBurst -> background
                     else -> foreground
-                } ?: return
+                } ?: break
 
                 queue.remove(next)
                 next.state = QueueState.Granted
@@ -926,8 +940,15 @@ internal class CacheLoadCoordinator(
                     next.execution,
                     backgroundWaiting = background != null && next.execution == CacheExecution.Foreground,
                 )
-                next.ready.complete(Unit)
+                val ready = granted ?: ArrayList<QueuedLoad>(1).also { granted = it }
+                ready.add(next)
             }
+            return granted
+        }
+
+        private fun List<QueuedLoad>?.completeGranted() {
+            if (this == null) return
+            for (load in this) load.ready.complete(Unit)
         }
 
         private fun grantImmediately(execution: CacheExecution): Boolean {

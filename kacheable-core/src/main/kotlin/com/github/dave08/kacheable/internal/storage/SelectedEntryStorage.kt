@@ -1,15 +1,26 @@
 package com.github.dave08.kacheable.internal.storage
 
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
-
-import com.github.dave08.kacheable.*
+import com.github.dave08.kacheable.CacheConfig
+import com.github.dave08.kacheable.CacheEntryRef
+import com.github.dave08.kacheable.CacheNamingStrategy
+import com.github.dave08.kacheable.CacheReadAttempt
+import com.github.dave08.kacheable.CacheReturn
+import com.github.dave08.kacheable.CacheStorage
+import com.github.dave08.kacheable.EnumMemberCacheReturn
+import com.github.dave08.kacheable.ExpiryType
+import com.github.dave08.kacheable.IsMemberCacheReturn
+import com.github.dave08.kacheable.Observer
 import com.github.dave08.kacheable.internal.CacheResultPolicy
-import com.github.dave08.kacheable.internal.OperationObservation
+import com.github.dave08.kacheable.internal.StorageWrite
+import com.github.dave08.kacheable.internal.batchReadStart
 import com.github.dave08.kacheable.internal.storage.hash.HashMapStorageStrategy
 import com.github.dave08.kacheable.internal.storage.string.StringStorageStrategy
+import com.github.dave08.kacheable.internal.timedEvent
+import com.github.dave08.kacheable.internal.writeSkipped
 import com.github.dave08.kacheable.store.KacheableStore
 import com.github.dave08.kacheable.store.StoreMutationScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /** Storage representation only: no loader, fallback, refresh, or coordination decisions. */
 internal class SelectedEntryStorage<K, V>(
@@ -19,7 +30,6 @@ internal class SelectedEntryStorage<K, V>(
     private val store: KacheableStore,
     private val naming: CacheNamingStrategy,
     private val config: CacheConfig?,
-    private val observation: OperationObservation,
 ) {
     private val namer = CacheEntryNamer(naming)
     private val requested = buildMap(requestedKeys.size) {
@@ -52,79 +62,77 @@ internal class SelectedEntryStorage<K, V>(
     fun address(key: K): StoreEntryName = resolved(key).address
     fun identity(key: K): String = resolved(key).identity
 
-    suspend fun read(keys: List<K>, attempt: CacheReadAttempt): Map<K, CachedValue<V>> {
+    suspend fun read(keys: List<K>, attempt: CacheReadAttempt, observation: Observer): Map<K, CachedValue<V>> {
         if (keys.isEmpty()) return emptyMap()
-        val started = observation.startTimer()
-        try {
-            val result = linkedMapOf<K, CachedValue<V>>()
-            val entries = if (attempt == CacheReadAttempt.PartitionContext) {
-                val siblingKeys = keys
-                buildMap { siblingKeys.forEach { key -> getOrPut(key) { resolved(key) } } }
-            } else {
-                requested
+        return observation.timedEvent(attempt.batchReadStart) { readSelected(keys, attempt) }
+    }
+
+    // Inlining this entire suspend function into timedEvent duplicates its state machine and prevents JIT compilation.
+    private suspend fun readSelected(keys: List<K>, attempt: CacheReadAttempt): Map<K, CachedValue<V>> {
+        val result = linkedMapOf<K, CachedValue<V>>()
+        val entries = if (attempt == CacheReadAttempt.PartitionContext) {
+            val siblingKeys = keys
+            buildMap { siblingKeys.forEach { key -> getOrPut(key) { resolved(key) } } }
+        } else {
+            requested
+        }
+        fun address(key: K): StoreEntryName = entries.getValue(key).address
+        fun membership(key: K): SetMembershipEntry = checkNotNull(entries.getValue(key).membership)
+        when (val view = entries.getValue(keys.first()).view) {
+            is IsMemberCacheReturn -> {
+                for ((_, group) in keys.groupBy { membership(it).membersKey }) {
+                    val spec = membership(group.first())
+                    val members = group.map { membership(it).requiredMember }.distinct()
+                    val positive = store.areSetMembers(spec.membersKey, members)
+                    val negative = if (view.cacheFalse) store.areSetMembers(spec.nonMembersKey, members.filterNot(positive::contains)) else emptySet()
+                    for (key in group) {
+                        val member = membership(key).requiredMember
+                        val value = when (member) { in positive -> true; in negative -> false; else -> continue }
+                        @Suppress("UNCHECKED_CAST")
+                        result[key] = CachedValue(value as V)
+                    }
+                    touch(spec.membersKey, positive.isNotEmpty())
+                    touch(spec.nonMembersKey, negative.isNotEmpty())
+                }
             }
-            fun address(key: K): StoreEntryName = entries.getValue(key).address
-            fun membership(key: K): SetMembershipEntry = checkNotNull(entries.getValue(key).membership)
-            when (val view = entries.getValue(keys.first()).view) {
-                is IsMemberCacheReturn -> {
-                    for ((_, group) in keys.groupBy { membership(it).membersKey }) {
-                        val spec = membership(group.first())
-                        val members = group.map { membership(it).requiredMember }.distinct()
-                        val positive = store.areSetMembers(spec.membersKey, members)
-                        val negative = if (view.cacheFalse) store.areSetMembers(spec.nonMembersKey, members.filterNot(positive::contains)) else emptySet()
-                        for (key in group) {
-                            val member = membership(key).requiredMember
-                            val value = when (member) { in positive -> true; in negative -> false; else -> continue }
+            is EnumMemberCacheReturn<*> -> {
+                for ((_, group) in keys.groupBy { membership(it).membersKey }) {
+                    val spec = membership(group.first())
+                    for ((index, value) in view.values.withIndex()) {
+                        val unresolved = group.filterNot(result::containsKey)
+                        if (unresolved.isEmpty()) break
+                        val classifiedKey = spec.classifiedKey(view.valueNames[index])
+                        val present = store.areSetMembers(classifiedKey, unresolved.map { membership(it).requiredMember }.distinct())
+                        for (key in unresolved) if (membership(key).requiredMember in present) {
                             @Suppress("UNCHECKED_CAST")
                             result[key] = CachedValue(value as V)
                         }
-                        touch(spec.membersKey, positive.isNotEmpty())
-                        touch(spec.nonMembersKey, negative.isNotEmpty())
-                    }
-                }
-                is EnumMemberCacheReturn<*> -> {
-                    for ((_, group) in keys.groupBy { membership(it).membersKey }) {
-                        val spec = membership(group.first())
-                        for ((index, value) in view.values.withIndex()) {
-                            val unresolved = group.filterNot(result::containsKey)
-                            if (unresolved.isEmpty()) break
-                            val classifiedKey = spec.classifiedKey(view.valueNames[index])
-                            val present = store.areSetMembers(classifiedKey, unresolved.map { membership(it).requiredMember }.distinct())
-                            for (key in unresolved) if (membership(key).requiredMember in present) {
-                                @Suppress("UNCHECKED_CAST")
-                                result[key] = CachedValue(value as V)
-                            }
-                            touch(classifiedKey, present.isNotEmpty())
-                        }
-                    }
-                }
-                else -> {
-                    val flat = keys.filter { address(it) is StoreEntryName.Flat }
-                    if (flat.isNotEmpty()) {
-                        val names = flat.map { (address(it) as StoreEntryName.Flat).key }.distinct()
-                        val raw = if (config?.expiryType == ExpiryType.after_access)
-                            store.getValuesRefreshingExpire(names, config.expiry) else store.getValues(names)
-                        for (key in flat) raw[(address(key) as StoreEntryName.Flat).key]?.let {
-                            result[key] = CachedValue(CacheResultPolicy.decodeCachedResult(it, config, entries.getValue(key).view.codec))
-                        }
-                    }
-                    val layered = keys.filter { address(it) is StoreEntryName.Layered }
-                    for ((hash, group) in layered.groupBy { (address(it) as StoreEntryName.Layered).key }) {
-                        val fields = group.map { (address(it) as StoreEntryName.Layered).entry }.distinct()
-                        val raw = store.getHashValues(hash, fields)
-                        for (key in group) raw[(address(key) as StoreEntryName.Layered).entry]?.let {
-                            result[key] = CachedValue(CacheResultPolicy.decodeCachedResult(it, config, entries.getValue(key).view.codec))
-                        }
-                        touch(hash, raw.isNotEmpty())
+                        touch(classifiedKey, present.isNotEmpty())
                     }
                 }
             }
-            observation.storageRead(attempt, if (result.isEmpty()) CacheReadResult.Absent else CacheReadResult.Present, started)
-            return result
-        } catch (failure: Throwable) {
-            observation.storageRead(attempt, CacheReadResult.Failed, started)
-            throw failure
+            else -> {
+                val flat = keys.filter { address(it) is StoreEntryName.Flat }
+                if (flat.isNotEmpty()) {
+                    val names = flat.map { (address(it) as StoreEntryName.Flat).key }.distinct()
+                    val raw = if (config?.expiryType == ExpiryType.after_access)
+                        store.getValuesRefreshingExpire(names, config.expiry) else store.getValues(names)
+                    for (key in flat) raw[(address(key) as StoreEntryName.Flat).key]?.let {
+                        result[key] = CachedValue(CacheResultPolicy.decodeCachedResult(it, config, entries.getValue(key).view.codec))
+                    }
+                }
+                val layered = keys.filter { address(it) is StoreEntryName.Layered }
+                for ((hash, group) in layered.groupBy { (address(it) as StoreEntryName.Layered).key }) {
+                    val fields = group.map { (address(it) as StoreEntryName.Layered).entry }.distinct()
+                    val raw = store.getHashValues(hash, fields)
+                    for (key in group) raw[(address(key) as StoreEntryName.Layered).entry]?.let {
+                        result[key] = CachedValue(CacheResultPolicy.decodeCachedResult(it, config, entries.getValue(key).view.codec))
+                    }
+                    touch(hash, raw.isNotEmpty())
+                }
+            }
         }
+        return result
     }
 
     private suspend fun touch(key: String, present: Boolean) {
@@ -132,7 +140,7 @@ internal class SelectedEntryStorage<K, V>(
     }
 
     /** Plans every value before submitting the existing grouped mutation operation. */
-    suspend fun publish(values: Map<K, V>, predicate: (V) -> Boolean) {
+    suspend fun publish(values: Map<K, V>, predicate: (V) -> Boolean, observation: Observer) {
         val writes = mutableListOf<suspend StoreMutationScope.() -> Unit>()
         val touched = linkedSetOf<String>()
         for ((key, value) in values) {
@@ -175,20 +183,15 @@ internal class SelectedEntryStorage<K, V>(
                 }
             }
             if (write != null) writes += write
-            else observation.storageWrite(CacheWriteResult.Skipped, observation.startTimer())
+            else observation.event(writeSkipped)
         }
         if (writes.isEmpty()) return
-        val started = observation.startTimer()
-        try {
+        observation.timedEvent(StorageWrite) {
             currentCoroutineContext().ensureActive()
             store.mutate {
                 writes.forEach { it() }
                 if (config != null && config.expiryType != ExpiryType.none) touched.forEach { setExpire(it, config.expiry) }
             }
-            observation.storageWrite(CacheWriteResult.Stored, started)
-        } catch (failure: Throwable) {
-            observation.storageWrite(CacheWriteResult.Failed, started)
-            throw failure
         }
     }
 }
