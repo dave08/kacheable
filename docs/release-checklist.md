@@ -3,27 +3,28 @@
 Use this before tagging a new public version.
 
 Release tags use the exact Gradle version without a `v` prefix. For example, project version
-`0.3.0-alpha05` is tagged `0.3.0-alpha05`, and consumers use that same version. Older `v`-prefixed
+`0.3.0-alpha06` is tagged `0.3.0-alpha06`, and consumers use that same version. Older `v`-prefixed
 tags remain valid historical releases. The `/v/` in JitPack's badge URL is only the version-badge
 endpoint and is unrelated to tag naming.
 
 1. Confirm the version in `build.gradle.kts` is new and does not already have a Git tag or JitPack
    build.
-2. Run the library verification:
+2. Run all library tests and publish locally.
 
    ```bash
-   ./gradlew :kacheable-core:test :kacheable-lettuce:test publishToMavenLocal
+   ./gradlew test publishToMavenLocal
    ```
 
-3. Verify the documented single-dependency installation against the published artifacts:
+3. Run both standalone consumers against Maven Local.
 
    ```bash
-   ./gradlew -p smoke-tests/publication -PkacheableVersion=0.3.0-alpha05 run
+   ./gradlew -p smoke-tests/publication -PkacheableVersion=0.3.0-alpha06 :run :telemetry:run
    ```
 
-   This standalone consumer compiles the public suspend/blocking APIs and runs ordinary-cache
-   and enumerable-partition checks, plus a load-only call through a delegated runtime. It depends only on the Lettuce artifact, so missing API
-   dependency exports fail here even when tests within the library pass.
+   The root consumer depends only on Lettuce. It checks the public suspend and blocking
+   APIs, cache operations, enumeration and delegation. The telemetry consumer depends
+   only on the adapters and verifies that a combined binding records a load and a hit.
+   Both rely on the published metadata to bring in core and the necessary SDK APIs.
 
    Run the [performance acceptance comparison](../benchmarks/acceptance/README.md) against the
    previous tag when modifying a hot path. Record mixed results and the affected scenarios.
@@ -31,19 +32,23 @@ endpoint and is unrelated to tag naming.
 4. Compile at least one real consumer against the local artifact version.
 5. Read the README quick-start examples against the current API.
 6. Check `CHANGELOG.md` for the release notes.
-7. Push the release branch to GitHub.
-8. Tag the exact version from `build.gradle.kts`, without adding a prefix:
+7. Verify the release commit on `master` and create an annotated tag with the exact Gradle version.
 
    ```bash
-   git tag 0.3.0-alpha05
-   git push origin 0.3.0-alpha05
+   git tag -a 0.3.0-alpha06 -m "Kacheable 0.3.0-alpha06"
    ```
 
-9. Confirm JitPack builds the tag and resolves both modules at the exact tag version:
+8. Push the branch and tag to GitHub together.
 
-   ```kotlin
-   implementation("com.github.dave08.kacheable:kacheable-core:0.3.0-alpha05")
-   implementation("com.github.dave08.kacheable:kacheable-lettuce:0.3.0-alpha05")
+   ```bash
+   git push --atomic origin master refs/tags/0.3.0-alpha06
+   ```
+
+9. Confirm JitPack built the tagged commit and run both consumers with Kacheable
+   dependencies resolved exclusively from JitPack.
+
+   ```bash
+   ./gradlew -p smoke-tests/publication -PkacheableVersion=0.3.0-alpha06 -Pjitpack :run :telemetry:run --rerun-tasks
    ```
 
 10. Do not move or reuse a published tag. Create a new patch or prerelease version for corrections.

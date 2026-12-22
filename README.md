@@ -3,8 +3,10 @@
 > [!IMPORTANT]
 > Kacheable is production-usable, but it is still a `0.x` library. The typed cache-key API is the intended direction and should be safe to try in real applications, while minor source-level refinements may still happen before `1.0` as community feedback comes in.
 >
-> Upgrading from alpha04 requires rebuilding consumers. Suspending cache loads now have finite default
-> deadlines. See the [alpha05 migration guide](docs/resilience-deadlines.md#upgrading-from-alpha04).
+> **0.3.0-alpha06 changes the cache factories.** Upgrade all Kacheable modules together and
+> recompile consumers, including applications that leave observation disabled. If you use
+> telemetry, follow the [alpha06 migration guide](docs/telemetry-and-tracing.md#migrating-from-030-alpha05).
+> Upgrading from alpha04 or earlier? Also review the [default deadlines](docs/resilience-deadlines.md#upgrading-from-alpha04).
 
 > [!NOTE]
 > Cached values currently use Kotlinx Serialization JSON by default, so stored value types should be `@Serializable` unless you provide a custom codec.
@@ -49,7 +51,7 @@ For the in-memory store and core API:
 
 ```kotlin
 dependencies {
-    implementation("com.github.dave08.kacheable:kacheable-core:0.3.0-alpha05")
+    implementation("com.github.dave08.kacheable:kacheable-core:0.3.0-alpha06")
 }
 ```
 
@@ -57,7 +59,16 @@ For Redis, use the Lettuce module instead; it brings in `kacheable-core` transit
 
 ```kotlin
 dependencies {
-    implementation("com.github.dave08.kacheable:kacheable-lettuce:0.3.0-alpha05")
+    implementation("com.github.dave08.kacheable:kacheable-lettuce:0.3.0-alpha06")
+}
+```
+
+For [cache telemetry](#cache-telemetry), add either adapter or both.
+
+```kotlin
+dependencies {
+    implementation("com.github.dave08.kacheable:kacheable-micrometer:0.3.0-alpha06")
+    implementation("com.github.dave08.kacheable:kacheable-opentelemetry:0.3.0-alpha06")
 }
 ```
 
@@ -154,7 +165,7 @@ cache.invalidate(artistSongCache.all())                       // 6
 - Typed miss policies for fallback and background loading
 - Blocking and suspending interfaces
 - In-memory, Redis/Lettuce, and no-op stores
-- Optional guarded hash loading with lazy sibling access (upcoming release)
+- Optional guarded hash loading with lazy sibling access
 - Per-cache expiry configuration
 - Opt-in loader resilience for cold-cache pressure
 - Durable snapshots for indexed/hash-style cache families
@@ -307,7 +318,7 @@ That is useful for paginated top-level results: each page is still one logical r
 
 ### Loading entries with lazy partition access
 
-The upcoming release adds optional guarded loading to the existing hash cache. A loader can
+Hash caches support optional guarded loading. A loader can
 read published siblings lazily, and Kacheable rejects writes based on expired or changed state.
 
 ```kotlin
@@ -915,8 +926,6 @@ Retention modes:
 | `SnapshotRetention.LatestAndPrevious` | Rotate latest to previous on flush, and fall back to previous when latest is missing or corrupt. |
 
 ## Cache telemetry
-
-The following adapters and binding API are unreleased. They are unavailable in 0.3.0-alpha05.
 
 Core runs without telemetry by default. Install the optional `:kacheable-micrometer`
 and `:kacheable-opentelemetry` adapters independently or together. Share the cache

@@ -21,8 +21,9 @@ old fields.
 ## Upgrading from alpha04
 
 - Update core and Lettuce together and rebuild all consumers and adapters against the same version.
-  The new fields change JVM constructor and `copy` signatures for `CacheResilienceConfig` and
-  `CacheSeriesSnapshot`. Kotlin call sites using the existing arguments can retain them.
+  The new fields change JVM constructor and `copy` signatures for `CacheResilienceConfig`.
+  Kotlin callers can retain the existing arguments. Alpha06 removes `CacheSeriesSnapshot`.
+  See the [telemetry migration guide](telemetry-and-tracing.md#migrating-from-030-alpha05).
 - Wire the three new duration fields into application configuration if the application binds cache
   policies itself. Keep any per-cache configuration object when it supplies one of the new budgets.
   A binder based on `java.time.Duration` needs a separate mapping to Kotlin's `Duration.INFINITE`

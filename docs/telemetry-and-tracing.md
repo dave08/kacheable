@@ -21,6 +21,7 @@ would replace the first because they have the same key.
 ## Binding a request
 
 ```kotlin
+import com.github.dave08.kacheable.invoke
 import com.github.dave08.kacheable.micrometer.MicrometerCacheTelemetry
 import com.github.dave08.kacheable.opentelemetry.OpenTelemetryCacheTelemetry
 import io.opentelemetry.context.Context
@@ -53,6 +54,8 @@ Java calls keep the current application span.
 For a synchronous entry point, use the blocking binding on the calling thread.
 
 ```kotlin
+import com.github.dave08.kacheable.blocking.invoke
+
 telemetry.blocking {
     blockingCache(albumKey(id)) { albums.loadBlocking(id) }
 }
@@ -158,6 +161,10 @@ Install an `ObservationBinding(observer)` in a coroutine or use
   valid. Retain only the parent information needed to start the work.
 
 ## Migrating from 0.3.0-alpha05
+
+Update every Kacheable module to `0.3.0-alpha06` and rebuild all consumers.
+The JVM signatures of both `Kacheable` and `BlockingKacheable` factories changed.
+See [installation](../README.md#installation) for the optional dependencies.
 
 Remove `telemetry` and `correlationProvider` from cache construction and
 install a binding around the relevant requests or jobs. Replace aggregate

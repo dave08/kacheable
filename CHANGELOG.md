@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.0-alpha06
 
-- Replace the factory's `telemetry` and `correlationProvider` arguments with a scoped
+- Replace the blocking and suspending factories’ `telemetry` and `correlationProvider` arguments with a scoped
   `Observer` SPI and [request binding](docs/telemetry-and-tracing.md#binding-a-request).
   This is a breaking change. Update all cache modules together and recompile callers.
 - Add independent [Micrometer and OpenTelemetry adapters](docs/telemetry-and-tracing.md#optional-adapters).
@@ -12,6 +12,11 @@
   Core tests use a small private recorder. Migrate consumers of diagnostic reports separately.
 - Record storage reads and writes as timed events. Separate batch admission from loading
   and distinguish skipped writes from failed writes.
+- Stop scalar fallback when the caller times out. Close batch contexts when the loader
+  returns and classify cancelled guarded loads before publication.
+- End the active Redis wait when ownership transfers to the loader.
+- Propagate snapshot cancellation immediately. Report failed reads and incomplete snapshots
+  separately from absent snapshots while preserving recovery from the previous slot.
 - Run [telemetry acceptance scenarios](benchmarks/acceptance/README.md#telemetry) in isolated JVMs.
   Report CPU time and allocations, and flag unstable measurements for investigation.
 
